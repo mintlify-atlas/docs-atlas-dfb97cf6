@@ -1,5 +1,5 @@
 ---
-title: "Extend the Platform with Custom Plugins"
+title: "Extending the Hedge Fund Backend with Custom Plugins"
 sidebarTitle: "Plugins"
 description: "Add custom feature transforms, ML models, signal generators, and backtest engines to the Hedge Fund Backend using the plugin registry system."
 ---
@@ -274,12 +274,15 @@ from app.plugins.signals import (  # noqa: E402, F401
 | **Feature** | `statistical.z_score` | Rolling z-score of any price column |
 | **Feature** | `statistical.hurst_exponent` | Hurst exponent via R/S analysis — detects trending vs mean-reverting regimes |
 | **Feature** | `statistical.volatility_regime` | Classifies rolling realised vol into low / mid / high regime labels |
-| **Feature** | `news.sentiment` | FinBERT-based news sentiment score (automated feature package) |
+| **Feature** | `automated.tsfresh` | tsfresh automated feature extraction from rolling price windows (minimal/efficient/comprehensive feature sets) |
+| **Feature** | `news.finbert_sentiment` | Full FinBERT sentiment feature set: positive, negative, neutral, uncertainty scores and article volume |
+| **Feature** | `news.sentiment_momentum` | Rolling mean of composite (positive − negative) FinBERT sentiment score |
+| **Feature** | `news.sentiment_divergence` | Signed sentiment spread (positive − negative), optionally z-score normalised |
 | **Model** | `ml.xgboost` | XGBoost gradient-boosted trees (`XGBRegressor`) |
 | **Model** | `ml.lightgbm` | LightGBM gradient-boosted trees (`LGBMRegressor`) |
 | **Model** | `ml.catboost` | CatBoost gradient-boosted trees |
 | **Model** | `ml.random_forest` | Scikit-learn `RandomForestRegressor` |
-| **Model** | `ml.lstm` | PyTorch LSTM sequence model |
+| **Model** | `dl.lstm` | PyTorch LSTM sequence model |
 | **Signal** | `signal.threshold` | Emits BUY/SELL/HOLD based on upper and lower prediction thresholds |
 | **Signal** | `signal.long_short` | Long-only, short-only, or long-short signal generation |
 | **Signal** | `signal.ranking` | Cross-sectional ranking of predictions across a universe |

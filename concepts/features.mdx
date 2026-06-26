@@ -1,5 +1,5 @@
 ---
-title: "Feature Engineering and the Feature Store"
+title: "Feature Engineering, Versioning, and the Feature Store"
 sidebarTitle: "Features"
 description: "Learn how the Feature Engine computes technical and news features, versions them with content-hash deduplication, and persists them in the Feature Store."
 ---
@@ -105,6 +105,8 @@ The generation request specifies the symbol, timeframe, and date window:
 The most important property of the Feature Store is **content-addressed deduplication**. The `version_hash` for a dataset is a SHA-256 digest of all its inputs:
 
 ```python
+import hashlib, json
+
 payload = {
     "plugin_key": "technical.rsi",
     "params": {"length": 14},
@@ -112,9 +114,10 @@ payload = {
     "timeframe": "1d",
     "start_date": "2020-01-01T00:00:00",
     "end_date":   "2024-01-01T00:00:00",
-    "source_fingerprint": "<sha256 of raw OHLCV bytes>"
+    "source_fingerprint": "<sha256 of raw OHLCV bytes>",
 }
-version_hash = sha256(json.dumps(payload, sort_keys=True))
+stable = json.dumps(payload, sort_keys=True, default=str, separators=(",", ":"))
+version_hash = hashlib.sha256(stable.encode("utf-8")).hexdigest()
 ```
 
 This gives three guarantees:

@@ -1,5 +1,5 @@
 ---
-title: "Signal Generation: Rule Trees and Plugins"
+title: "Signal Generation: Rule Trees, Plugins, and Output Modes"
 sidebarTitle: "Signals"
 description: "Learn how the Signal Engine converts ML model predictions into BUY/SELL/HOLD trade signals using configurable rule trees or plugin generators."
 ---
@@ -46,7 +46,7 @@ A `SignalLogic` row stores the complete rule tree together with output and posit
 | Field | Type | Description |
 |-------|------|-------------|
 | `rule_tree` | `RuleGroup[]` | Ordered list of rule groups — first match wins |
-| `output_mode` | `string` | `"discrete"` (BUY/SELL/HOLD) or `"numeric"` (+1/0/-1) |
+| `output_mode` | `string` | `"discrete"` (BUY/SELL/HOLD), `"numeric"` (+1/0/-1), or `"score"` (raw prediction pass-through) |
 | `position_mode` | `string` | `"long_only"`, `"long_short"`, or `"portfolio"` |
 | `strategy_id` | `UUID \| null` | Optional back-reference to the owning strategy |
 
@@ -172,6 +172,10 @@ Output is a `signal` column containing the strings `"BUY"`, `"SELL"`, or `"HOLD"
 ### Numeric Mode (`output_mode: "numeric"`)
 
 Output is a `signal` column containing `+1` (long), `-1` (short), or `0` (flat). This mode is required when feeding signals directly to portfolio optimisers or to the vectorbt backtest engine's signal-weight sizing mode.
+
+### Score Mode (`output_mode: "score"`)
+
+Output is a `signal` column containing the raw floating-point prediction value with no thresholding applied. Useful when passing signals to downstream portfolio construction layers that perform their own ranking or weight optimisation.
 
 ## Signal Summary
 

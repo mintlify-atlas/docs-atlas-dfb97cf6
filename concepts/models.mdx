@@ -1,7 +1,7 @@
 ---
-title: "ML Model Training, Tuning, and AutoML"
+title: "ML Model Training, Hyperparameter Tuning, and AutoML"
 sidebarTitle: "Models"
-description: "How the Model Training Engine handles time-series cross-validation, Optuna hyperparameter tuning, and AutoML leaderboard generation for quantitative models."
+description: "How the Model Training Engine handles time-series cross-validation, Optuna hyperparameter tuning, and AutoML leaderboard scoring for quantitative models."
 ---
 
 The Hedge Fund Backend treats ML models as first-class, versioned research artifacts. A **model definition** records which algorithm to use, with what parameters, and links back to the MLflow run that produced its weights. The **Model Training Engine** assembles feature datasets into a training matrix, runs time-series cross-validation to measure generalisation, fits a final model on the full window, and persists the serialised artifact to S3/MinIO — all while logging every metric to MLflow so experiments are fully reproducible.

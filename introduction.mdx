@@ -1,7 +1,7 @@
 ---
 title: "Hedge Fund Backend: Quant Research Platform"
 sidebarTitle: "Introduction"
-description: "Hedge Fund Backend is a FastAPI service exposing a full REST API for quant strategy research, ML model training, backtesting, validation, and AI-driven research orchestration."
+description: "Async FastAPI Research Layer for quant strategy research: feature store, ML model training, vectorbt/Backtrader backtesting, and walk-forward validation."
 ---
 
 The Hedge Fund Backend is a production-grade, asynchronous research platform built for quantitative researchers and algorithmic traders who need a disciplined, reproducible toolchain — from raw market data all the way to strategy promotion. It is designed as the **Research Layer** of a broader multi-service quant stack: a standalone FastAPI service that integrates with an upstream Market Data Layer, a downstream Portfolio Layer, and MLflow for experiment governance. Whether you are building signal libraries, training gradient-boosted ensembles, running walk-forward validation, or orchestrating an AI research agent, every workflow is exposed as a clean REST API backed by async SQLAlchemy, Celery workers, S3-native artifact storage, and a plugin registry that makes adding new models or engines a matter of dropping in a single module.
@@ -11,7 +11,7 @@ The Hedge Fund Backend is a production-grade, asynchronous research platform bui
 The platform has been built across a series of focused engineering phases, each adding a self-contained layer of capability on top of the ones before it.
 
 **Phase 1 — Domain Models + CRUD + Plugin Architecture**
-Defines the five core domain models (`Strategy`, `Feature`, `MLModel`, `Experiment`, `Backtest`) as async SQLAlchemy 2.0 ORM classes with UUID primary keys, timestamps, and versioning. Full REST CRUD for each resource is generated from a generic `CRUDRepository` to eliminate per-resource boilerplate. The plugin system (`app/plugins/`) exposes `BaseFeature`, `BaseModel`, `BaseSignalGenerator`, and `BaseBacktestEngine` abstract interfaces plus a `PluginRegistry` — new compute plugins can be registered by adding a single module with no changes to core code.
+Defines the five core domain models (`Strategy`, `Feature`, `MLModel`, `Experiment`, `Backtest`) as async SQLAlchemy 2.0 ORM classes with UUID primary keys, timestamps, and versioning. Full REST CRUD for each resource is generated from a generic `CRUDRepository` to eliminate per-resource boilerplate. The plugin system (`app/plugins/`) exposes `BaseFeature`, `BaseModel`, `BaseSignalGenerator`, and `BaseBacktestEngine` abstract interfaces (all defined in `app/plugins/base.py`) plus a `PluginRegistry` (`app/plugins/registry.py`) — new compute plugins can be registered by adding a single module with no changes to core code.
 
 **Phase 2 — Feature Engine + Feature Store**
 Introduces `FeatureDataset`, a model that tracks every generated instance of a feature (per symbol, timeframe, and date range). A SHA-256 content hash over plugin key, params, and source fingerprint provides deterministic versioning: identical inputs reuse existing results, while changed source data triggers a new version without overwriting history. Computed features are stored as Parquet files in S3/MinIO, with metadata lineage in Postgres and a Redis cache fronting repeated reads within a session.

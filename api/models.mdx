@@ -1,5 +1,5 @@
 ---
-title: "Models API — Training, Tuning, and AutoML"
+title: "Models API — CV Training, Optuna Tuning, and AutoML"
 sidebarTitle: "Models"
 description: "REST endpoints for ML model management, time-series cross-validated training, Optuna hyperparameter tuning, and AutoML leaderboard generation."
 ---
@@ -87,8 +87,7 @@ curl -X POST http://localhost:8000/api/v1/models \
     "name": "XGBoost v1",
     "model_type": "xgboost",
     "family": "machine_learning",
-    "parameters": {"n_estimators": 100, "max_depth": 5},
-    "description": "Baseline XGBoost model"
+    "parameters": {"n_estimators": 100, "max_depth": 5}
   }'
 ```
 

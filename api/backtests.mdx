@@ -1,7 +1,7 @@
 ---
 title: "Backtests API — Execution, Results, and Parameter Sweeps"
 sidebarTitle: "Backtests"
-description: "REST endpoints for configuring and running backtests with vectorbt or Backtrader, downloading equity curves and trade lists, comparing runs, and sweeping parameters."
+description: "Create and run backtests with vectorbt or Backtrader. Download equity curves and trade lists, compare multiple runs, and run grid-search parameter sweeps."
 ---
 
 The Backtests API is the computational core of the Hedge Fund platform. A backtest ties a trading strategy to a specific engine (vectorbt or Backtrader), an execution configuration (capital, commission, slippage, signal logic), and a date range. Once created, a backtest can be triggered synchronously for immediate results or dispatched to the Celery worker pool for non-blocking execution. After a run completes, the API surfaces structured performance, risk, and trading metrics, downloadable equity curves and trade lists, side-by-side multi-run comparison, and full grid-search parameter sweeps — all against a single persistent database record that advances through `pending → running → completed` (or `failed`).

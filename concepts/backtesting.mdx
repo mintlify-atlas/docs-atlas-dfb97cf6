@@ -1,10 +1,10 @@
 ---
-title: "Backtesting with vectorbt and Backtrader"
+title: "Backtesting: vectorbt, Backtrader, and Lean Engines"
 sidebarTitle: "Backtesting"
-description: "Run strategy backtests using vectorbt or Backtrader, with 14+ computed metrics including CAGR, Sharpe, Sortino, max drawdown, VaR, CVaR, and trade-level statistics."
+description: "Run strategy backtests with vectorbt, Backtrader, or Lean. Covers 18 metrics: CAGR, Sharpe, Sortino, max drawdown, VaR, CVaR, win rate, and profit factor."
 ---
 
-Backtesting is the process of replaying a strategy's signal logic against historical price data to estimate how it would have performed. The Hedge Fund Backend's **Backtest Engine** resolves all of a strategy's referenced artifacts — features, model predictions, signal logic — feeds them to either vectorbt or Backtrader, and persists the resulting equity curve, trade list, and a comprehensive suite of performance metrics. A completed backtest is a prerequisite for validation and strategy promotion.
+Backtesting is the process of replaying a strategy's signal logic against historical price data to estimate how it would have performed. The Hedge Fund Backend's **Backtest Engine** resolves all of a strategy's referenced artifacts — features, model predictions, signal logic — feeds them to vectorbt, Backtrader, or Lean, and persists the resulting equity curve, trade list, and a comprehensive suite of performance metrics. A completed backtest is a prerequisite for validation and strategy promotion.
 
 ## BacktestPipeline
 
@@ -22,7 +22,7 @@ Strategy config
    └── symbol + timeframe ─► OHLCV prices
          │
          ▼
-     Backtest Engine (vectorbt | Backtrader)
+     Backtest Engine (vectorbt | backtrader | lean)
          │
          ▼
      compute_metrics() → BacktestMetrics
@@ -34,7 +34,7 @@ Strategy config
      Write metrics dict to Backtest.metrics (JSONB)
 ```
 
-The execution request that triggers this pipeline:
+The execution request that triggers this pipeline. The `engine` field accepts `"vectorbt"`, `"backtrader"`, or `"lean"`:
 
 ```json
 // POST /api/backtests
@@ -61,16 +61,19 @@ The execution request that triggers this pipeline:
 
 ## Backtest Engines
 
-<CardGroup cols={2}>
+<CardGroup cols={3}>
   <Card title="vectorbt" icon="bolt">
     **Fast vectorized simulation.** Operates on NumPy arrays in a single pass — backtests over years of daily data complete in milliseconds. Supports `discrete` (BUY/SELL/HOLD) and `numeric` (±1) signal modes. Preferred engine for parameter sweeps and AutoML comparisons where speed matters.
   </Card>
   <Card title="Backtrader" icon="gears">
     **Event-driven simulation.** Processes bars one at a time, firing order execution, fill, and commission events. More realistic for strategies that require order management, position sizing logic, or custom broker models. A custom `BacktraderStrategy` class is built dynamically from the signal series.
   </Card>
+  <Card title="Lean" icon="chart-candlestick">
+    **QuantConnect Lean engine.** Production-grade, multi-asset simulation with institutional-quality fill modelling, margin, and corporate-action handling. Use `"engine": "lean"` in the execution request to target this adapter.
+  </Card>
 </CardGroup>
 
-Both engines call the same `compute_metrics()` function after their run completes, ensuring that metrics definitions are identical regardless of which engine was used.
+All three engines call the same `compute_metrics()` function after their run completes, ensuring that metrics definitions are identical regardless of which engine was used.
 
 <Note>
   The `size_type` field in `BacktestRunConfig` controls position sizing:
@@ -95,13 +98,19 @@ After execution, the `Backtest` record exposes:
 
 ## Metrics Reference
 
-The `compute_metrics()` function (in `app/engines/backtest_engine/metrics.py`) computes 18 metrics organised into three groups. These are stored flat in the `Backtest.metrics` JSONB column with prefixes `perf_`, `risk_`, and `trade_`:
+The `compute_metrics()` function (in `app/engines/backtest_engine/metrics.py`) stores 20 values flat in the `Backtest.metrics` JSONB column. Two top-level keys (`total_return`, `bars_in_market`) are unprefixed; the remaining 18 carry `perf_`, `risk_`, or `trade_` prefixes:
+
+### Top-Level Keys (unprefixed)
+
+| Metric | Key | Description |
+|--------|-----|-------------|
+| Total Return | `total_return` | `(final_equity / initial_capital) - 1` |
+| Bars in Market | `bars_in_market` | Number of bars where a non-zero position was held |
 
 ### Performance Metrics
 
 | Metric | Key | Description |
 |--------|-----|-------------|
-| Total Return | `total_return` | `(final_equity / initial_capital) - 1` |
 | CAGR | `perf_cagr` | Compound Annual Growth Rate: `(final/initial)^(1/n_years) - 1` |
 | Sharpe Ratio | `perf_sharpe_ratio` | Annualised excess return / annualised volatility |
 | Sortino Ratio | `perf_sortino_ratio` | Annualised excess return / downside deviation |

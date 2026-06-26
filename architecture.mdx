@@ -1,7 +1,7 @@
 ---
 title: "Hedge Fund Backend System Architecture"
 sidebarTitle: "Architecture"
-description: "Deep dive into the layered architecture of the Hedge Fund Backend: domain models, engines, plugin system, Celery workers, event bus, and external integrations."
+description: "Layered architecture of the Hedge Fund Backend: domain models, engine pipelines, plugin registry, Celery workers, S3/MinIO storage, and Kafka event bus."
 ---
 
 The Hedge Fund Backend is designed as a single-responsibility **Research Layer** service within a larger microservice architecture. It owns the full lifecycle of quantitative strategy research — from feature computation and model training through backtesting and validation — and delegates market data ingestion to an upstream service and live portfolio execution to a downstream one. Internally the platform is structured as a series of concentric layers: a thin FastAPI routing layer, a set of stateless engine pipelines that implement the business logic, a plugin registry that decouples compute from infrastructure, and a durable storage tier spread across PostgreSQL, S3/MinIO, Redis, and MLflow. Understanding this separation makes it straightforward to extend any single layer without touching the others.
@@ -27,40 +27,46 @@ backend/app/
 ├── core/                 Cross-cutting infrastructure
 │   ├── config.py         pydantic-settings Settings class
 │   ├── storage.py        boto3/MinIO S3 client wrapper
-│   └── cache.py          Redis cache client
+│   ├── cache.py          Redis cache client
+│   └── mlflow_client.py  MLflow tracking client wrapper
 │
 ├── db/                   Database layer
 │   ├── session.py        async SQLAlchemy engine + session factory
-│   ├── base.py           declarative base with UUID PK mixin
+│   ├── mixins.py         declarative base with UUID PK mixin
 │   ├── crud_base.py      generic CRUDRepository (no per-resource boilerplate)
 │   └── models_registry.py  single import point for Alembic autogenerate
 │
 ├── domain/               ORM models + Pydantic schemas, one sub-package per resource
 │   ├── strategy/         Strategy ORM + Create/Update/Read schemas
 │   ├── feature/          Feature + FeatureDataset ORM + schemas
-│   ├── model/            MLModel ORM + schemas
-│   ├── experiment/       Experiment ORM + schemas
+│   ├── model/            MLModel + Experiment ORM + schemas
+│   ├── signal/           Signal ORM + schemas
 │   └── backtest/         Backtest ORM + schemas
 │
 ├── engines/              Stateless pipeline implementations
-│   ├── feature_engine/   FeaturePipeline, FeatureStore, versioning, market_data_client
-│   ├── backtest_engine/  BacktestPipeline, VectorBTAdapter, BacktraderAdapter, metrics, storage
-│   ├── model_engine/     Trainer, CV splitters, Optuna tuner, AutoML, dataset assembler
-│   ├── signal_engine/    Signal generation pipeline
-│   └── validation_engine/ Walk-forward + CPCV validation
+│   ├── feature_engine/        FeaturePipeline, FeatureStore, versioning, market_data_client
+│   ├── backtest_engine/       BacktestPipeline, VectorBTAdapter, BacktraderAdapter, metrics, storage
+│   ├── model_training_engine/ Trainer, CV splitters, Optuna tuner, AutoML, dataset assembler
+│   ├── signal_engine/         Signal generation pipeline
+│   ├── news_engine/           FinBERT sentiment pipeline
+│   ├── validation_engine/     Walk-forward + CPCV validation
+│   ├── tracking/              MLflow tracking service
+│   └── promotion/             Strategy promotion service
 │
 ├── plugins/              Abstract interfaces + plugin registries
-│   ├── base_feature.py   BaseFeature ABC
-│   ├── base_model.py     BaseModel ABC
-│   ├── base_signal.py    BaseSignalGenerator ABC
-│   ├── base_backtest.py  BaseBacktestEngine ABC
-│   └── registry.py       PluginRegistry (maps key → class)
+│   ├── base.py           BaseFeature, BaseModel, BaseSignalGenerator, BaseBacktestEngine ABCs
+│   ├── registry.py       PluginRegistry (maps key → class)
+│   ├── features/         Feature plugin implementations (technical, statistical, news_sentiment)
+│   ├── models/           Model plugin implementations (xgboost, lightgbm, catboost, lstm, rf)
+│   └── signals/          Signal plugin implementations (threshold, long_short, ranking, portfolio)
 │
 ├── workers/              Celery task definitions
 │   ├── celery_app.py     shared Celery application instance
 │   ├── feature_tasks.py  feature generation tasks
 │   ├── training_tasks.py model train + tune tasks
 │   ├── backtest_tasks.py backtest execution task
+│   ├── signal_tasks.py   signal generation tasks
+│   ├── validation_tasks.py walk-forward + CPCV validation tasks
 │   └── sweep_tasks.py    parameter sweep fan-out task
 │
 ├── events/               Event bus (Kafka / NATS / noop)
@@ -228,10 +234,12 @@ The plugin system is the extensibility backbone of the platform. Every compute-h
 
 ```
 PluginRegistry  (app/plugins/registry.py)
+        │   Base ABCs defined in app/plugins/base.py
         │
         ├── Feature Plugins      (BaseFeature)
-        │     ├── RSIFeature       key: "rsi"
-        │     ├── ATRFeature       key: "atr"
+        │     ├── Technical        app/plugins/features/technical.py
+        │     ├── Statistical      app/plugins/features/statistical.py
+        │     ├── NewsSentiment    app/plugins/features/news_sentiment.py
         │     └── <YourPlugin>     key: "<your_key>"
         │
         ├── Model Plugins        (BaseModel)
@@ -242,14 +250,17 @@ PluginRegistry  (app/plugins/registry.py)
         │     └── LSTMModel        key: "lstm"
         │
         ├── Signal Plugins       (BaseSignalGenerator)
-        │     └── ThresholdSignal  key: "threshold"
+        │     ├── ThresholdSignal  key: "threshold"
+        │     ├── LongShortSignal  key: "long_short"
+        │     ├── RankingSignal    key: "ranking"
+        │     └── PortfolioSignal  key: "portfolio"
         │
         └── Backtest Engines     (BaseBacktestEngine)
-              ├── VectorBTAdapter  key: "vectorbt"
+              ├── VectorBTAdapter   key: "vectorbt"
               └── BacktraderAdapter key: "backtrader"
 ```
 
-To add a new plugin, implement the appropriate abstract base class, place the module in the relevant sub-package under `app/plugins/`, and call `registry.register("<your_key>", YourPluginClass)`. No changes to routers, engines, or any other core module are required.
+To add a new plugin, implement the appropriate abstract base class from `app/plugins/base.py`, place the module in the relevant sub-package under `app/plugins/`, and call `registry.register("<your_key>", YourPluginClass)`. No changes to routers, engines, or any other core module are required.
 
 <Tip>
   Consult the [Plugin Architecture guide](/guides/plugins) for a step-by-step walkthrough of implementing and registering a custom feature plugin, including the required method signatures and how to surface plugin-specific hyperparameter search spaces to the Optuna tuner.

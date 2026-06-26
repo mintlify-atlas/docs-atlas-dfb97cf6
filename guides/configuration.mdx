@@ -1,7 +1,7 @@
 ---
 title: "Configure Hedge Fund Backend via Environment Variables"
 sidebarTitle: "Configuration"
-description: "Complete reference for all environment variables that control the Hedge Fund Backend service, including database, cache, storage, MLflow, and event bus settings."
+description: "Complete reference for every environment variable in the Hedge Fund Backend, covering database, cache, object storage, MLflow, and messaging settings."
 ---
 
 All runtime configuration for the Hedge Fund Backend is centralised in `app/core/config.py` using [pydantic-settings](https://docs.pydantic.dev/latest/concepts/pydantic_settings/). At startup the `Settings` class is instantiated once via `@lru_cache` and shared across the entire process. Every field maps directly to an environment variable of the same name. You can supply values through the OS environment, a `.env` file in the project root, or both — environment variables take precedence over `.env` entries. No code changes are ever required to reconfigure the service.

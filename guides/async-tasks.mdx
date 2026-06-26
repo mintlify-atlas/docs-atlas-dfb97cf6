@@ -1,7 +1,7 @@
 ---
-title: "Async Task Queue with Celery and Redis"
+title: "Async Task Queue with Celery and Redis in Hedge Fund Backend"
 sidebarTitle: "Async Tasks"
-description: "Learn how to dispatch long-running operations as Celery background tasks and poll their status using the task status endpoint."
+description: "Learn how to dispatch long-running model training, backtest, and signal jobs as Celery background tasks and poll their status via the task endpoint."
 ---
 
 All long-running compute operations in the Hedge Fund Backend — model training, hyperparameter tuning, feature generation, backtest execution, parameter sweeps, signal generation, walk-forward validation, and CPCV validation — can be dispatched to the Celery worker pool. When dispatched asynchronously the API returns immediately with a `task_id`; the client then polls a lightweight status endpoint until the task completes. This design keeps the FastAPI event loop free for interactive requests while expensive CPU/GPU work runs in isolated worker processes.

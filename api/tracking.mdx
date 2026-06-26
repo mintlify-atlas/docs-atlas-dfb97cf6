@@ -1,5 +1,5 @@
 ---
-title: "Experiment Tracking API — MLflow Run Management"
+title: "Experiment Tracking API — MLflow Run Management and Search"
 sidebarTitle: "Tracking"
 description: "REST endpoints for querying MLflow experiment runs, viewing metric histories, comparing hyperparameters across runs, and listing experiments."
 ---
@@ -72,7 +72,7 @@ curl "https://api.example.com/api/v1/tracking/runs?run_type=walk_forward&strateg
 
 <ParamField path="GET" type="endpoint">/api/v1/tracking/runs/\{run_id\}</ParamField>
 
-Returns full metadata for a single MLflow run including all logged parameters, final metric values, and all tags. Metric values here are the final (last-step) values; use the `/metrics` sub-resource for the complete per-step history.
+Returns full metadata for a single MLflow run including all logged parameters, final metric values, and all tags. The `/metrics` sub-resource exposes the same final metric values as a dedicated response.
 
 #### Path Parameters
 
@@ -132,11 +132,11 @@ curl https://api.example.com/api/v1/tracking/runs/abc123def456
 
 ---
 
-### Get Metric History
+### Get Run Metrics
 
 <ParamField path="GET" type="endpoint">/api/v1/tracking/runs/\{run_id\}/metrics</ParamField>
 
-Returns the complete per-step history for every metric logged to a run. This is essential for plotting training curves, fold-by-fold validation progress, or epoch-level loss curves from deep learning runs.
+Returns the final logged metric values for every metric recorded against a run. Values are sourced directly from `run.data.metrics` via the `get_run_metrics` client function, which returns a flat dictionary of metric name to final float value. Returns an empty `metrics` object if the run is not found.
 
 #### Path Parameters
 
@@ -151,18 +151,7 @@ Returns the complete per-step history for every metric logged to a run. This is 
 </ResponseField>
 
 <ResponseField name="metrics" type="object">
-  Dictionary keyed by metric name. Each value is a list of step records.
-  <Expandable title="Step record fields">
-    <ResponseField name="step" type="integer">
-      The step number at which this metric value was logged (0-indexed).
-    </ResponseField>
-    <ResponseField name="value" type="float">
-      The metric value at this step.
-    </ResponseField>
-    <ResponseField name="timestamp" type="integer">
-      Unix epoch milliseconds when this data point was logged.
-    </ResponseField>
-  </Expandable>
+  Flat dictionary of metric name → final float value as stored in `run.data.metrics`. Returns an empty object `{}` if the run does not exist.
 </ResponseField>
 
 ```bash
@@ -173,16 +162,10 @@ curl https://api.example.com/api/v1/tracking/runs/abc123def456/metrics
 {
   "run_id": "abc123def456",
   "metrics": {
-    "oos_sharpe": [
-      { "step": 0, "value": 0.82, "timestamp": 1699900920000 },
-      { "step": 1, "value": 1.14, "timestamp": 1699901040000 },
-      { "step": 2, "value": 1.42, "timestamp": 1699901280000 }
-    ],
-    "max_drawdown": [
-      { "step": 0, "value": -0.2103, "timestamp": 1699900920000 },
-      { "step": 1, "value": -0.1647, "timestamp": 1699901040000 },
-      { "step": 2, "value": -0.1231, "timestamp": 1699901280000 }
-    ]
+    "oos_sharpe": 1.42,
+    "oos_sortino": 1.87,
+    "max_drawdown": -0.1231,
+    "calmar_ratio": 1.15
   }
 }
 ```

@@ -1,7 +1,7 @@
 ---
 title: "AI Research Agents API — Automated Strategy Research"
 sidebarTitle: "Agents"
-description: "REST endpoints for the AI Research Agent pipeline. Orchestrate feature discovery, AutoML, hyperparameter tuning, backtesting, validation, and governance via natural language queries."
+description: "REST endpoints for the AI Research Agent pipeline: orchestrate feature discovery, AutoML, hyperparameter tuning, backtesting, validation, and governance."
 ---
 
 The **ResearchManagerAgent** is the orchestration backbone of the Hedge Fund Backend's quantitative research system. When you submit a natural language query, the manager parses it for symbol tickers, timeframe hints, and date ranges, then sequentially dispatches six specialist agents — each building on the outputs of those before it. Every agent writes its results back into a shared `AgentContext` that flows through the entire pipeline, accumulating feature IDs, model artefacts, backtest runs, and governance flags as research progresses.

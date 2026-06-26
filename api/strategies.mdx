@@ -1,0 +1,514 @@
+---
+title: "Strategies API — CRUD and Promotion Endpoints"
+sidebarTitle: "Strategies"
+description: "REST endpoints for creating, managing, and promoting trading strategies. Includes CRUD operations, promotion workflow, and strategy status checks."
+---
+
+Strategies are the top-level research artifacts in the Hedge Fund Backend. Each strategy encapsulates a universe of ticker symbols, a target timeframe, references to one or more features and an ML model, and an optional signal logic definition. Strategies progress through a well-defined lifecycle — `draft` → `backtested` → `validated` → `promoted` → `archived` — and can only be promoted to the Portfolio Construction Layer once they carry a `validated` status and at least one completed backtest. The endpoints below cover full CRUD management as well as the promotion workflow that publishes a `StrategyValidated` event to the internal event bus.
+
+---
+
+## CRUD Endpoints
+
+### Create Strategy
+
+<CodeGroup>
+```bash curl
+curl -X POST https://api.example.com/api/v1/strategies \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "Momentum Alpha v1",
+    "description": "Dual-momentum strategy on large-cap US equities",
+    "universe": ["AAPL", "MSFT", "NVDA", "GOOGL"],
+    "timeframe": "1d",
+    "feature_ids": [
+      "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+      "b2c3d4e5-f6a7-8901-bcde-f12345678901"
+    ],
+    "model_id": "c3d4e5f6-a7b8-9012-cdef-123456789012",
+    "signal_logic_id": null,
+    "pipeline_config": {}
+  }'
+```
+</CodeGroup>
+
+`POST /api/v1/strategies`
+
+Creates a new strategy in `draft` status. All fields from `StrategyBase` are accepted. The `name` field is required; all others are optional and default to safe empty values.
+
+#### Request Body
+
+<ParamField body="name" type="string" required>
+  Human-readable strategy name. Maximum 255 characters. Stored with a database index for fast lookup.
+</ParamField>
+
+<ParamField body="description" type="string">
+  Free-text description of the strategy's hypothesis and methodology.
+</ParamField>
+
+<ParamField body="universe" type="string[]" default="[]">
+  List of ticker symbols this strategy trades. For example `["AAPL", "MSFT", "NVDA"]`.
+</ParamField>
+
+<ParamField body="timeframe" type="string" default="1d">
+  Candle resolution. Common values: `1m`, `5m`, `15m`, `1h`, `4h`, `1d`, `1w`.
+</ParamField>
+
+<ParamField body="feature_ids" type="uuid[]" default="[]">
+  Array of Feature UUIDs whose computed columns will be fed into the model at inference time.
+</ParamField>
+
+<ParamField body="model_id" type="uuid">
+  UUID of the `MLModel` that generates predictions for this strategy. May be attached later.
+</ParamField>
+
+<ParamField body="signal_logic_id" type="uuid">
+  UUID of the `SignalLogic` row that converts model predictions into BUY/SELL/HOLD decisions.
+</ParamField>
+
+<ParamField body="pipeline_config" type="object" default="{}">
+  Arbitrary JSONB configuration forwarded to the feature and signal pipelines at runtime.
+</ParamField>
+
+#### Response — `201 Created`
+
+<ResponseField name="id" type="uuid">
+  Unique identifier of the newly created strategy.
+</ResponseField>
+
+<ResponseField name="name" type="string">
+  Strategy name as provided.
+</ResponseField>
+
+<ResponseField name="description" type="string | null">
+  Optional description.
+</ResponseField>
+
+<ResponseField name="universe" type="string[]">
+  Ticker universe.
+</ResponseField>
+
+<ResponseField name="timeframe" type="string">
+  Candle resolution.
+</ResponseField>
+
+<ResponseField name="feature_ids" type="uuid[]">
+  Linked feature IDs.
+</ResponseField>
+
+<ResponseField name="model_id" type="uuid | null">
+  Linked ML model ID.
+</ResponseField>
+
+<ResponseField name="signal_logic_id" type="uuid | null">
+  Linked signal logic ID.
+</ResponseField>
+
+<ResponseField name="pipeline_config" type="object">
+  Pipeline configuration blob.
+</ResponseField>
+
+<ResponseField name="status" type="string">
+  Lifecycle status. Always `"draft"` on creation.
+</ResponseField>
+
+<ResponseField name="version" type="integer">
+  Optimistic-concurrency version counter. Starts at `1`.
+</ResponseField>
+
+<ResponseField name="created_at" type="datetime">
+  ISO 8601 timestamp of creation.
+</ResponseField>
+
+<ResponseField name="updated_at" type="datetime">
+  ISO 8601 timestamp of the last update.
+</ResponseField>
+
+<Expandable title="Example response">
+```json
+{
+  "id": "d4e5f6a7-b8c9-0123-def0-234567890123",
+  "name": "Momentum Alpha v1",
+  "description": "Dual-momentum strategy on large-cap US equities",
+  "universe": ["AAPL", "MSFT", "NVDA", "GOOGL"],
+  "timeframe": "1d",
+  "feature_ids": [
+    "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+    "b2c3d4e5-f6a7-8901-bcde-f12345678901"
+  ],
+  "model_id": "c3d4e5f6-a7b8-9012-cdef-123456789012",
+  "signal_logic_id": null,
+  "pipeline_config": {},
+  "status": "draft",
+  "version": 1,
+  "created_at": "2024-11-01T09:00:00Z",
+  "updated_at": "2024-11-01T09:00:00Z"
+}
+```
+</Expandable>
+
+---
+
+### List Strategies
+
+`GET /api/v1/strategies`
+
+Returns a paginated array of all strategies ordered by creation time. Use `skip` and `limit` for cursor-style pagination.
+
+<CodeGroup>
+```bash curl
+curl "https://api.example.com/api/v1/strategies?skip=0&limit=25"
+```
+</CodeGroup>
+
+#### Query Parameters
+
+<ParamField query="skip" type="integer" default="0">
+  Number of records to skip. Used for offset-based pagination.
+</ParamField>
+
+<ParamField query="limit" type="integer" default="100">
+  Maximum number of strategies to return in a single response.
+</ParamField>
+
+#### Response — `200 OK`
+
+Returns `list[StrategyRead]`. Each element has the same shape as the [Create Strategy](#create-strategy) response above.
+
+---
+
+### Get Strategy
+
+`GET /api/v1/strategies/{strategy_id}`
+
+Retrieves a single strategy by its UUID.
+
+<CodeGroup>
+```bash curl
+curl https://api.example.com/api/v1/strategies/d4e5f6a7-b8c9-0123-def0-234567890123
+```
+</CodeGroup>
+
+#### Path Parameters
+
+<ParamField path="strategy_id" type="uuid" required>
+  UUID of the strategy to retrieve.
+</ParamField>
+
+#### Response
+
+Returns `StrategyRead` on `200 OK`. Returns `404 Not Found` with `{"detail": "Strategy not found"}` if no strategy exists for the given ID.
+
+---
+
+### Update Strategy
+
+`PATCH /api/v1/strategies/{strategy_id}`
+
+Partially updates a strategy. Only the fields included in the request body are modified; omitted fields are left unchanged. This is especially useful for transitioning `status` between lifecycle stages or attaching a model after initial creation.
+
+<CodeGroup>
+```bash curl
+curl -X PATCH https://api.example.com/api/v1/strategies/d4e5f6a7-b8c9-0123-def0-234567890123 \
+  -H "Content-Type: application/json" \
+  -d '{
+    "status": "validated",
+    "model_id": "c3d4e5f6-a7b8-9012-cdef-123456789012"
+  }'
+```
+</CodeGroup>
+
+#### Path Parameters
+
+<ParamField path="strategy_id" type="uuid" required>
+  UUID of the strategy to update.
+</ParamField>
+
+#### Request Body (`StrategyUpdate` — all fields optional)
+
+<ParamField body="name" type="string">
+  New name. Maximum 255 characters.
+</ParamField>
+
+<ParamField body="description" type="string | null">
+  Updated description.
+</ParamField>
+
+<ParamField body="universe" type="string[]">
+  Replacement ticker universe.
+</ParamField>
+
+<ParamField body="timeframe" type="string">
+  New candle resolution.
+</ParamField>
+
+<ParamField body="feature_ids" type="uuid[]">
+  Full replacement list of feature IDs.
+</ParamField>
+
+<ParamField body="model_id" type="uuid | null">
+  Attach or detach the linked ML model.
+</ParamField>
+
+<ParamField body="signal_logic_id" type="uuid | null">
+  Attach or detach signal logic.
+</ParamField>
+
+<ParamField body="pipeline_config" type="object">
+  Replacement pipeline config blob.
+</ParamField>
+
+<ParamField body="status" type="string">
+  Manually set the lifecycle status. Accepted values: `draft`, `backtested`, `validated`, `promoted`, `archived`.
+</ParamField>
+
+<Note>
+  Promotion and demotion status changes should normally go through the dedicated `/promote` and `/demote` endpoints, which also handle event publishing and prerequisite validation.
+</Note>
+
+#### Response — `200 OK`
+
+Returns the updated `StrategyRead` object. Returns `404 Not Found` if the strategy does not exist.
+
+---
+
+### Delete Strategy
+
+`DELETE /api/v1/strategies/{strategy_id}`
+
+Permanently deletes a strategy and its database row.
+
+<CodeGroup>
+```bash curl
+curl -X DELETE https://api.example.com/api/v1/strategies/d4e5f6a7-b8c9-0123-def0-234567890123
+```
+</CodeGroup>
+
+#### Path Parameters
+
+<ParamField path="strategy_id" type="uuid" required>
+  UUID of the strategy to delete.
+</ParamField>
+
+#### Response
+
+`204 No Content` on success. `404 Not Found` if the strategy does not exist.
+
+<Warning>
+  Deletion is permanent. Associated backtests and experiments retain their `strategy_id` foreign key but the strategy row itself cannot be recovered. Archive strategies instead of deleting them when audit trails matter.
+</Warning>
+
+---
+
+## Promotion Endpoints
+
+The promotion workflow controls the transition of a strategy from the research environment into the live Portfolio Construction Layer. Promotion publishes a `StrategyValidated` event to the internal event bus. The `/status` endpoint lets you inspect promotion readiness before attempting a promotion.
+
+### Promote Strategy
+
+`POST /api/v1/strategies/{strategy_id}/promote`
+
+Promotes a validated strategy to the Portfolio Construction Layer. The service checks that the strategy has `validated` status and at least one completed backtest before publishing the event. Returns `409 Conflict` if any promotion requirement is unmet.
+
+<CodeGroup>
+```bash curl
+curl -X POST https://api.example.com/api/v1/strategies/d4e5f6a7-b8c9-0123-def0-234567890123/promote \
+  -H "Content-Type: application/json" \
+  -d '{"confidence_override": 0.85}'
+```
+</CodeGroup>
+
+#### Path Parameters
+
+<ParamField path="strategy_id" type="uuid" required>
+  UUID of the strategy to promote.
+</ParamField>
+
+#### Request Body
+
+<ParamField body="confidence_override" type="float | null" default="null">
+  Optional override for the model confidence threshold forwarded in the promotion event payload. When `null`, the model's stored confidence value is used.
+</ParamField>
+
+#### Response — `200 OK`
+
+<ResponseField name="success" type="boolean">
+  `true` when the strategy was successfully promoted and the event was published.
+</ResponseField>
+
+<ResponseField name="message" type="string">
+  Human-readable outcome message from the promotion service.
+</ResponseField>
+
+<ResponseField name="payload_sent" type="object">
+  The exact `StrategyValidated` event payload that was dispatched to the event bus.
+</ResponseField>
+
+<Expandable title="Example response">
+```json
+{
+  "success": true,
+  "message": "Strategy promoted to portfolio layer",
+  "payload_sent": {
+    "strategy_id": "d4e5f6a7-b8c9-0123-def0-234567890123",
+    "name": "Momentum Alpha v1",
+    "confidence": 0.85,
+    "universe": ["AAPL", "MSFT", "NVDA", "GOOGL"],
+    "timeframe": "1d",
+    "promoted_at": "2024-11-15T14:30:00Z"
+  }
+}
+```
+</Expandable>
+
+<Expandable title="Example 409 response — requirements not met">
+```json
+{
+  "detail": "Strategy must have validated status and at least one completed backtest before promotion"
+}
+```
+</Expandable>
+
+---
+
+### Demote Strategy
+
+`POST /api/v1/strategies/{strategy_id}/demote`
+
+Rolls back a promoted strategy to `validated` status. Use this to pull a strategy from the portfolio layer without archiving it, preserving all backtests and history.
+
+<CodeGroup>
+```bash curl
+curl -X POST https://api.example.com/api/v1/strategies/d4e5f6a7-b8c9-0123-def0-234567890123/demote \
+  -H "Content-Type: application/json" \
+  -d '{"reason": "Underperforming against benchmark — pulling for re-tuning"}'
+```
+</CodeGroup>
+
+#### Path Parameters
+
+<ParamField path="strategy_id" type="uuid" required>
+  UUID of the strategy to demote.
+</ParamField>
+
+#### Request Body
+
+<ParamField body="reason" type="string" default='""'>
+  Free-text explanation for the demotion. Recorded in the audit log for compliance purposes.
+</ParamField>
+
+#### Response — `200 OK`
+
+Returns the updated strategy state from the promotion service after the rollback completes.
+
+---
+
+### Get Strategy Status
+
+`GET /api/v1/strategies/{strategy_id}/status`
+
+Returns the current lifecycle status of a strategy alongside a promotion readiness checklist. Call this endpoint before attempting a promotion to confirm all requirements are satisfied without risking a `409` error.
+
+<CodeGroup>
+```bash curl
+curl https://api.example.com/api/v1/strategies/d4e5f6a7-b8c9-0123-def0-234567890123/status
+```
+</CodeGroup>
+
+#### Path Parameters
+
+<ParamField path="strategy_id" type="uuid" required>
+  UUID of the strategy to inspect.
+</ParamField>
+
+#### Response — `200 OK`
+
+<ResponseField name="strategy_id" type="string">
+  UUID of the strategy (serialized as string).
+</ResponseField>
+
+<ResponseField name="name" type="string">
+  Human-readable strategy name.
+</ResponseField>
+
+<ResponseField name="status" type="string">
+  Current lifecycle status. One of: `draft`, `backtested`, `validated`, `promoted`, `archived`.
+</ResponseField>
+
+<ResponseField name="promotion_ready" type="boolean">
+  `true` when both `has_validated_status` and `has_completed_backtest` are `true`. This is the single gate check before calling `/promote`.
+</ResponseField>
+
+<ResponseField name="checklist" type="object">
+  Detailed breakdown of each promotion prerequisite.
+
+  <Expandable title="Checklist fields">
+    <ResponseField name="checklist.has_validated_status" type="boolean">
+      `true` when the strategy's status is exactly `validated`.
+    </ResponseField>
+
+    <ResponseField name="checklist.has_completed_backtest" type="boolean">
+      `true` when at least one backtest row linked to this strategy has `status = COMPLETED`.
+    </ResponseField>
+
+    <ResponseField name="checklist.is_promoted" type="boolean">
+      `true` when the strategy is currently in the `promoted` state. Informational — not a gate.
+    </ResponseField>
+  </Expandable>
+</ResponseField>
+
+<ResponseField name="n_backtests" type="integer">
+  Count of completed backtests linked to this strategy.
+</ResponseField>
+
+<Expandable title="Example response — ready to promote">
+```json
+{
+  "strategy_id": "d4e5f6a7-b8c9-0123-def0-234567890123",
+  "name": "Momentum Alpha v1",
+  "status": "validated",
+  "promotion_ready": true,
+  "checklist": {
+    "has_validated_status": true,
+    "has_completed_backtest": true,
+    "is_promoted": false
+  },
+  "n_backtests": 3
+}
+```
+</Expandable>
+
+<Expandable title="Example response — not ready (still draft)">
+```json
+{
+  "strategy_id": "d4e5f6a7-b8c9-0123-def0-234567890123",
+  "name": "Momentum Alpha v1",
+  "status": "draft",
+  "promotion_ready": false,
+  "checklist": {
+    "has_validated_status": false,
+    "has_completed_backtest": false,
+    "is_promoted": false
+  },
+  "n_backtests": 0
+}
+```
+</Expandable>
+
+<Tip>
+  Use the `checklist` fields to drive UI indicators in the strategy dashboard — each boolean maps directly to a step in the research pipeline that must be completed before promotion.
+</Tip>
+
+---
+
+## Strategy Lifecycle Reference
+
+The `status` field follows a linear progression, though manual overrides via `PATCH` are permitted for administrative purposes.
+
+| Status | Description |
+|---|---|
+| `draft` | Initial state. Strategy is being configured; no backtests have been run. |
+| `backtested` | At least one backtest has been executed against this strategy. |
+| `validated` | Research team has reviewed backtest results and approved the strategy for promotion consideration. |
+| `promoted` | Strategy has been published to the Portfolio Construction Layer and is active. |
+| `archived` | Strategy has been retired and removed from active consideration. |

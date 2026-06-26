@@ -1,0 +1,343 @@
+---
+title: "Experiments API — Run Tracking and Comparison"
+sidebarTitle: "Experiments"
+description: "REST endpoints for recording experiment runs, querying results, and comparing metrics across up to 10 runs to identify the best-performing configuration."
+---
+
+The Experiments API stores the complete audit trail of every research run — parameters, metrics, artifact paths, MLflow run IDs, dataset version hashes, feature version hashes, model version hashes, and the Git commit at the time of the run. While the training and validation engines write `Experiment` rows automatically as a side-effect of calling the training endpoints, this API also exposes full CRUD so that external scripts, notebooks, or CI pipelines can register their own runs. The comparison endpoint drives the Experiment Tracker UI's side-by-side view, computing a `metric_diff` structure that highlights the best-performing run per metric so researchers can immediately identify winning configurations.
+
+---
+
+## Experiment CRUD
+
+### Create an Experiment Record
+
+<ParamField path="POST" type="string">/api/v1/experiments</ParamField>
+
+Registers a new experiment run record. All version and lineage fields are optional so that records can be created incrementally — for example, writing `parameters` at dispatch time and then patching in `metrics` and `mlflow_run_id` once the run completes.
+
+#### Request Body — `ExperimentCreate`
+
+<ParamField body="strategy_id" type="string (UUID)" required>
+  UUID of the strategy this experiment belongs to. All experiments must be scoped to a strategy for the comparison and filtering queries to work correctly.
+</ParamField>
+
+<ParamField body="feature_version" type="string">
+  Content hash (e.g. SHA-256 prefix) of the feature dataset version used in this run. Optional; populated automatically when triggered through the training endpoint.
+</ParamField>
+
+<ParamField body="model_version" type="string">
+  Version identifier of the model artifact produced or used by this run.
+</ParamField>
+
+<ParamField body="dataset_version" type="string">
+  Version hash of the training dataset assembly used in this run.
+</ParamField>
+
+<ParamField body="git_commit_hash" type="string">
+  Git commit SHA at the time the run was dispatched, for full code-level reproducibility.
+</ParamField>
+
+<ParamField body="mlflow_run_id" type="string">
+  MLflow run ID. If you use the platform's training endpoints, this is set automatically from the MLflow client.
+</ParamField>
+
+<ParamField body="parameters" type="object">
+  Free-form hyperparameter dict recorded at the time of the run. Defaults to `{}`.
+</ParamField>
+
+<ParamField body="metrics" type="object">
+  Free-form metric results dict. Defaults to `{}`. Common keys: `"mse"`, `"mae"`, `"directional_accuracy"`, `"sharpe"`.
+</ParamField>
+
+<ParamField body="artifacts" type="object">
+  Dictionary of artifact labels to S3 URIs, e.g. `{"model": "s3://research-artifacts/models/MODEL_UUID/model.pkl", "feature_importance": "s3://..."}`. Defaults to `{}`.
+</ParamField>
+
+#### Response — `ExperimentRead`
+
+<ResponseField name="id" type="string (UUID)">
+  Unique experiment identifier.
+</ResponseField>
+
+<ResponseField name="strategy_id" type="string (UUID)">
+  Parent strategy UUID.
+</ResponseField>
+
+<ResponseField name="feature_version" type="string | null">
+  Feature dataset version hash.
+</ResponseField>
+
+<ResponseField name="model_version" type="string | null">
+  Model artifact version.
+</ResponseField>
+
+<ResponseField name="dataset_version" type="string | null">
+  Training dataset version hash.
+</ResponseField>
+
+<ResponseField name="git_commit_hash" type="string | null">
+  Git commit SHA.
+</ResponseField>
+
+<ResponseField name="mlflow_run_id" type="string | null">
+  MLflow run ID.
+</ResponseField>
+
+<ResponseField name="parameters" type="object">
+  Recorded hyperparameters.
+</ResponseField>
+
+<ResponseField name="metrics" type="object">
+  Recorded result metrics.
+</ResponseField>
+
+<ResponseField name="artifacts" type="object">
+  Map of artifact labels to S3 URIs.
+</ResponseField>
+
+<ResponseField name="created_at" type="string (datetime)">
+  ISO 8601 creation timestamp.
+</ResponseField>
+
+```bash
+curl -X POST http://localhost:8000/api/v1/experiments \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "strategy_id": "STRATEGY_UUID",
+    "mlflow_run_id": "abc123def456",
+    "git_commit_hash": "f3a1b2c4d5e6",
+    "parameters": {
+      "n_estimators": 200,
+      "max_depth": 5,
+      "learning_rate": 0.05
+    },
+    "metrics": {
+      "mse": 0.0023,
+      "mae": 0.0341,
+      "directional_accuracy": 0.54
+    },
+    "artifacts": {
+      "model": "s3://research-artifacts/models/MODEL_UUID/model.pkl"
+    }
+  }'
+```
+
+---
+
+### List Experiments
+
+<ParamField path="GET" type="string">/api/v1/experiments</ParamField>
+
+Returns a paginated list of experiment records, optionally filtered to a single strategy.
+
+#### Query Parameters
+
+<ParamField query="strategy_id" type="string (UUID)">
+  Filter results to experiments belonging to this strategy. If omitted, all experiments across all strategies are returned (subject to `skip`/`limit`).
+</ParamField>
+
+<ParamField query="skip" type="integer">
+  Number of records to skip. Default `0`.
+</ParamField>
+
+<ParamField query="limit" type="integer">
+  Maximum records to return. Default `100`.
+</ParamField>
+
+**Response:** Array of `ExperimentRead` objects.
+
+```bash
+# All experiments for a strategy
+curl "http://localhost:8000/api/v1/experiments?strategy_id=STRATEGY_UUID&skip=0&limit=20"
+
+# All experiments (paginated)
+curl "http://localhost:8000/api/v1/experiments?skip=0&limit=100"
+```
+
+---
+
+### Get an Experiment
+
+<ParamField path="GET" type="string">/api/v1/experiments/\{experiment_id\}</ParamField>
+
+Fetches a single experiment record by UUID.
+
+<ParamField path="experiment_id" type="string (UUID)" required>
+  UUID of the experiment to retrieve.
+</ParamField>
+
+**Response:** `ExperimentRead` object.
+
+**Errors:** `404 Experiment not found`.
+
+```bash
+curl http://localhost:8000/api/v1/experiments/EXP_UUID
+```
+
+---
+
+### Update an Experiment
+
+<ParamField path="PATCH" type="string">/api/v1/experiments/\{experiment_id\}</ParamField>
+
+Partially updates an experiment record. Useful for back-filling `metrics`, `mlflow_run_id`, or `artifacts` after an async training job completes.
+
+#### Request Body (all optional)
+
+<ParamField body="mlflow_run_id" type="string">
+  Set or update the linked MLflow run ID.
+</ParamField>
+
+<ParamField body="parameters" type="object">
+  Replace the stored parameters dict.
+</ParamField>
+
+<ParamField body="metrics" type="object">
+  Replace the stored metrics dict.
+</ParamField>
+
+<ParamField body="artifacts" type="object">
+  Replace the stored artifacts dict.
+</ParamField>
+
+**Response:** Updated `ExperimentRead` object.
+
+**Errors:** `404 Experiment not found`.
+
+```bash
+curl -X PATCH http://localhost:8000/api/v1/experiments/EXP_UUID \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "mlflow_run_id": "new_run_abc",
+    "metrics": {"mse": 0.0019, "directional_accuracy": 0.57}
+  }'
+```
+
+---
+
+### Delete an Experiment
+
+<ParamField path="DELETE" type="string">/api/v1/experiments/\{experiment_id\}</ParamField>
+
+Permanently removes an experiment record from the database.
+
+<Warning>
+  Deleting an experiment record does **not** delete the linked MLflow run or S3 artifacts. Those must be cleaned up independently through MLflow's tracking API or your object-store management tooling.
+</Warning>
+
+**Response:** `204 No Content`
+
+**Errors:** `404 Experiment not found`.
+
+```bash
+curl -X DELETE http://localhost:8000/api/v1/experiments/EXP_UUID
+```
+
+---
+
+## Run Comparison
+
+### Compare Multiple Experiment Runs
+
+<ParamField path="POST" type="string">/api/v1/experiments/compare</ParamField>
+
+Performs a side-by-side comparison of 2 to 10 experiment runs. Returns the full detail of each run alongside a `metric_diff` structure that, for every metric key present across any of the selected runs, lists the per-run values and identifies the best-performing run ID.
+
+#### Request Body
+
+A JSON array of experiment UUIDs (2–10 items).
+
+```json
+["EXP_UUID_1", "EXP_UUID_2", "EXP_UUID_3"]
+```
+
+#### Response
+
+<ResponseField name="experiments" type="array of objects">
+  Full detail rows for each requested experiment, in the same order as the input IDs.
+  <Expandable title="Experiment row fields">
+    <ResponseField name="id" type="string">Experiment UUID.</ResponseField>
+    <ResponseField name="strategy_id" type="string">Parent strategy UUID.</ResponseField>
+    <ResponseField name="feature_version" type="string | null">Feature dataset version hash.</ResponseField>
+    <ResponseField name="model_version" type="string | null">Model artifact version.</ResponseField>
+    <ResponseField name="dataset_version" type="string | null">Training dataset version hash.</ResponseField>
+    <ResponseField name="git_commit_hash" type="string | null">Git commit SHA.</ResponseField>
+    <ResponseField name="mlflow_run_id" type="string | null">MLflow run ID.</ResponseField>
+    <ResponseField name="parameters" type="object">Recorded hyperparameters.</ResponseField>
+    <ResponseField name="metrics" type="object">Recorded result metrics.</ResponseField>
+    <ResponseField name="artifacts" type="object">Artifact URI map.</ResponseField>
+    <ResponseField name="created_at" type="string (datetime)">Run creation timestamp.</ResponseField>
+  </Expandable>
+</ResponseField>
+
+<ResponseField name="metric_diff" type="object">
+  For each metric key found across any of the runs, provides the per-run values and the ID of the best-performing run.
+  <Expandable title="metric_diff structure">
+    <ResponseField name="{metric_key}.values" type="object">
+      Map of experiment ID → metric value for this key. `null` if the run did not record that metric.
+    </ResponseField>
+    <ResponseField name="{metric_key}.best_id" type="string">
+      UUID of the experiment with the lowest numeric value for this metric. `null` if no numeric values are present.
+    </ResponseField>
+  </Expandable>
+</ResponseField>
+
+<Note>
+  `metric_diff.best_id` is determined by selecting the experiment with the **lowest** numeric value for each metric. This is correct for error metrics such as MSE and MAE. For metrics where higher is better (e.g. `directional_accuracy`, `sharpe`), interpret `best_id` as the run with the smallest value — i.e. the field points at the *minimum*, so for maximization metrics you should select the run whose value is furthest from `best_id`.
+</Note>
+
+**Example response:**
+
+```json
+{
+  "experiments": [
+    {
+      "id": "EXP_UUID_1",
+      "strategy_id": "STRATEGY_UUID",
+      "feature_version": "sha256:abc123",
+      "model_version": "sha256:def456",
+      "mlflow_run_id": "run_001",
+      "parameters": {"n_estimators": 200, "max_depth": 5},
+      "metrics": {"mse": 0.0023, "directional_accuracy": 0.54},
+      "artifacts": {"model": "s3://research-artifacts/models/MODEL_UUID_1/model.pkl"},
+      "created_at": "2024-01-15T10:30:00"
+    },
+    {
+      "id": "EXP_UUID_2",
+      "strategy_id": "STRATEGY_UUID",
+      "feature_version": "sha256:abc123",
+      "model_version": "sha256:ghi789",
+      "mlflow_run_id": "run_002",
+      "parameters": {"n_estimators": 400, "max_depth": 7},
+      "metrics": {"mse": 0.0031, "directional_accuracy": 0.49},
+      "artifacts": {"model": "s3://research-artifacts/models/MODEL_UUID_2/model.pkl"},
+      "created_at": "2024-01-16T09:15:00"
+    }
+  ],
+  "metric_diff": {
+    "mse": {
+      "values": {"EXP_UUID_1": 0.0023, "EXP_UUID_2": 0.0031},
+      "best_id": "EXP_UUID_1"
+    },
+    "directional_accuracy": {
+      "values": {"EXP_UUID_1": 0.54, "EXP_UUID_2": 0.49},
+      "best_id": "EXP_UUID_2"
+    }
+  }
+}
+```
+
+**Errors:**
+- `400 Bad Request` — if more than 10 UUIDs are supplied.
+- `404 Not Found` — if any of the supplied IDs does not exist in the database. The error detail lists the missing IDs.
+
+```bash
+curl -X POST http://localhost:8000/api/v1/experiments/compare \
+  -H 'Content-Type: application/json' \
+  -d '["EXP_UUID_1", "EXP_UUID_2", "EXP_UUID_3"]'
+```
+
+<Tip>
+  For per-run MLflow metric histories (step-level loss curves, epoch metrics) and full hyperparameter diffs with change highlighting, use the Tracking API at `POST /api/v1/tracking/runs/compare`. The Experiments API comparison endpoint is designed for high-level result comparison across strategy runs, while the Tracking API provides granular MLflow artifact introspection.
+</Tip>

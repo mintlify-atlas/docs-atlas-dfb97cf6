@@ -1,0 +1,384 @@
+---
+title: "Features API — CRUD, Generation, and Feature Store"
+sidebarTitle: "Features"
+description: "REST endpoints for feature definition management, on-demand computation via the Feature Engine, dataset versioning, and plugin discovery."
+---
+
+The Features API manages two distinct concepts: feature *definitions* (the plugin configuration stored in the database) and feature *datasets* (the computed parquet files stored in S3/MinIO). This separation allows the same definition to be computed over different symbols, timeframes, and date ranges while maintaining full version history via SHA-256 content hashing. A `Feature` row captures a plugin key, its hyperparameters, a human-readable name and type, and an optional storage URI prefix. A `FeatureDataset` row represents one generated instance of that definition — bound to a specific symbol, timeframe, and date range — and is addressed by a `version_hash` derived from all its inputs, including the source data fingerprint.
+
+---
+
+## Feature CRUD
+
+### Create a Feature Definition
+
+<ParamField path="POST" type="string">/api/v1/features</ParamField>
+
+Creates a new feature definition record. The definition is not computed at this point — use the [generation endpoints](#feature-generation) to produce a dataset.
+
+#### Request Body
+
+<ParamField body="name" type="string" required>
+  Human-readable name for this feature, e.g. `"14-period RSI"`. Maximum 255 characters.
+</ParamField>
+
+<ParamField body="plugin_key" type="string" required>
+  Plugin identifier resolved through the feature plugin registry, e.g. `"technical.rsi"` or `"statistical.autocorr"`. Use `GET /api/v1/features/plugins/available` to enumerate registered keys.
+</ParamField>
+
+<ParamField body="type" type="string" required>
+  Feature category. One of: `"technical"`, `"statistical"`, `"automated"`, `"news"`, `"fundamental"`, `"macro"`.
+</ParamField>
+
+<ParamField body="parameters" type="object">
+  Plugin-specific hyperparameters passed to the feature plugin constructor, e.g. `{"period": 14}`. Defaults to `{}`.
+</ParamField>
+
+<ParamField body="description" type="string">
+  Optional free-text description of this feature definition.
+</ParamField>
+
+#### Response — `FeatureRead`
+
+<ResponseField name="id" type="string (UUID)">
+  Unique identifier assigned at creation.
+</ResponseField>
+
+<ResponseField name="name" type="string">
+  The feature name.
+</ResponseField>
+
+<ResponseField name="plugin_key" type="string">
+  The resolved plugin key.
+</ResponseField>
+
+<ResponseField name="type" type="string">
+  Feature category.
+</ResponseField>
+
+<ResponseField name="parameters" type="object">
+  Hyperparameters stored with the definition.
+</ResponseField>
+
+<ResponseField name="description" type="string | null">
+  Human-readable description.
+</ResponseField>
+
+<ResponseField name="version" type="integer">
+  Optimistic-lock version counter, incremented on every update.
+</ResponseField>
+
+<ResponseField name="storage_uri" type="string | null">
+  S3/MinIO key prefix under which generated datasets for this definition are stored. Populated after first generation.
+</ResponseField>
+
+<ResponseField name="created_at" type="string (datetime)">
+  ISO 8601 creation timestamp.
+</ResponseField>
+
+<ResponseField name="updated_at" type="string (datetime)">
+  ISO 8601 last-updated timestamp.
+</ResponseField>
+
+```bash
+curl -X POST http://localhost:8000/api/v1/features \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "name": "14-period RSI",
+    "plugin_key": "technical.rsi",
+    "type": "technical",
+    "parameters": {"period": 14},
+    "description": "Relative Strength Index with a 14-bar lookback"
+  }'
+```
+
+---
+
+### List Feature Definitions
+
+<ParamField path="GET" type="string">/api/v1/features</ParamField>
+
+Returns a paginated list of all feature definitions.
+
+#### Query Parameters
+
+<ParamField query="skip" type="integer">
+  Number of records to skip. Default `0`.
+</ParamField>
+
+<ParamField query="limit" type="integer">
+  Maximum records to return. Default `100`.
+</ParamField>
+
+**Response:** Array of `FeatureRead` objects.
+
+```bash
+curl "http://localhost:8000/api/v1/features?skip=0&limit=25"
+```
+
+---
+
+### Get a Feature Definition
+
+<ParamField path="GET" type="string">/api/v1/features/\{feature_id\}</ParamField>
+
+Fetches a single feature definition by its UUID.
+
+<ParamField path="feature_id" type="string (UUID)" required>
+  UUID of the feature definition to retrieve.
+</ParamField>
+
+**Response:** `FeatureRead` object.
+
+**Errors:** `404 Feature not found` if the ID does not exist.
+
+```bash
+curl http://localhost:8000/api/v1/features/550e8400-e29b-41d4-a716-446655440000
+```
+
+---
+
+### Update a Feature Definition
+
+<ParamField path="PATCH" type="string">/api/v1/features/\{feature_id\}</ParamField>
+
+Partially updates a feature definition. Only supplied fields are changed; omitted fields retain their current values.
+
+#### Request Body (all fields optional)
+
+<ParamField body="name" type="string">
+  Updated name.
+</ParamField>
+
+<ParamField body="plugin_key" type="string">
+  Updated plugin key.
+</ParamField>
+
+<ParamField body="type" type="string">
+  Updated feature category.
+</ParamField>
+
+<ParamField body="parameters" type="object">
+  Replacement hyperparameter dict. Replaces the entire `parameters` object (not merged).
+</ParamField>
+
+<ParamField body="description" type="string">
+  Updated description.
+</ParamField>
+
+<ParamField body="storage_uri" type="string">
+  Override the S3 prefix for this definition's datasets.
+</ParamField>
+
+**Response:** Updated `FeatureRead` object.
+
+**Errors:** `404 Feature not found`.
+
+```bash
+curl -X PATCH http://localhost:8000/api/v1/features/550e8400-e29b-41d4-a716-446655440000 \
+  -H 'Content-Type: application/json' \
+  -d '{"description": "Updated: 14-bar RSI on close price"}'
+```
+
+---
+
+### Delete a Feature Definition
+
+<ParamField path="DELETE" type="string">/api/v1/features/\{feature_id\}</ParamField>
+
+Permanently removes a feature definition from the database.
+
+<Warning>
+  Deleting a feature definition does **not** remove the generated `FeatureDataset` rows or the underlying S3 objects. Clean up orphaned datasets separately if storage reclamation is required.
+</Warning>
+
+**Response:** `204 No Content`
+
+**Errors:** `404 Feature not found`.
+
+```bash
+curl -X DELETE http://localhost:8000/api/v1/features/550e8400-e29b-41d4-a716-446655440000
+```
+
+---
+
+## Feature Generation
+
+### Generate (or Reuse) a Feature Dataset
+
+<ParamField path="POST" type="string">/api/v1/features/\{feature_id\}/generate</ParamField>
+
+Computes a feature dataset for the requested symbol, timeframe, and date range — or returns the cached version if one already exists for the exact same inputs. The Feature Engine derives a SHA-256 `version_hash` from the tuple `(plugin_key, parameters, symbol, timeframe, start_date, end_date, source_fingerprint)`. If a `FeatureDataset` row with that hash already exists in the store, it is returned immediately without any recomputation, making repeated calls safe and cheap.
+
+#### Path Parameter
+
+<ParamField path="feature_id" type="string (UUID)" required>
+  UUID of the feature definition to compute.
+</ParamField>
+
+#### Request Body
+
+<ParamField body="symbol" type="string" required>
+  Ticker symbol to compute the feature for, e.g. `"AAPL"` or `"BTC-USD"`.
+</ParamField>
+
+<ParamField body="timeframe" type="string" required>
+  OHLCV bar size. Supported values: `"1d"`, `"1h"`, `"1w"`. Default `"1d"`.
+</ParamField>
+
+<ParamField body="start_date" type="string" required>
+  ISO 8601 start of the date range, e.g. `"2023-01-01T00:00:00"`.
+</ParamField>
+
+<ParamField body="end_date" type="string" required>
+  ISO 8601 end of the date range (exclusive), e.g. `"2024-01-01T00:00:00"`.
+</ParamField>
+
+#### Response — `FeatureGenerateResponse`
+
+<ResponseField name="dataset" type="FeatureDatasetRead">
+  <Expandable title="FeatureDatasetRead fields">
+    <ResponseField name="id" type="string (UUID)">
+      Unique dataset identifier.
+    </ResponseField>
+    <ResponseField name="feature_id" type="string (UUID)">
+      The definition this dataset was computed from.
+    </ResponseField>
+    <ResponseField name="symbol" type="string">
+      Ticker symbol.
+    </ResponseField>
+    <ResponseField name="timeframe" type="string">
+      Bar size used during computation.
+    </ResponseField>
+    <ResponseField name="start_date" type="string (datetime)">
+      Requested start of the date range.
+    </ResponseField>
+    <ResponseField name="end_date" type="string (datetime)">
+      Requested end of the date range.
+    </ResponseField>
+    <ResponseField name="version_hash" type="string">
+      SHA-256 content hash of all inputs including source data fingerprint. Identical inputs always produce the same hash.
+    </ResponseField>
+    <ResponseField name="storage_uri" type="string">
+      S3/MinIO URI where the computed parquet file is stored.
+    </ResponseField>
+    <ResponseField name="row_count" type="integer | null">
+      Number of rows in the generated dataset. Null if the plugin did not report row count.
+    </ResponseField>
+    <ResponseField name="columns" type="array of strings">
+      Column names present in the generated dataset.
+    </ResponseField>
+    <ResponseField name="created_at" type="string (datetime)">
+      When this dataset version was first computed.
+    </ResponseField>
+  </Expandable>
+</ResponseField>
+
+<ResponseField name="preview" type="array of objects">
+  First 10 rows of the generated feature data as a list of row dicts, useful for quick visual inspection in the UI.
+</ResponseField>
+
+**Errors:**
+- `404 Feature not found` — the `feature_id` does not exist in the database.
+- `422 Unprocessable Entity` — the Market Data Layer returned an empty OHLCV frame for the requested symbol and date range.
+
+```bash
+curl -X POST http://localhost:8000/api/v1/features/550e8400-e29b-41d4-a716-446655440000/generate \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "symbol": "AAPL",
+    "timeframe": "1d",
+    "start_date": "2023-01-01T00:00:00",
+    "end_date": "2024-01-01T00:00:00"
+  }'
+```
+
+---
+
+### Force Recompute a Feature Dataset
+
+<ParamField path="POST" type="string">/api/v1/features/\{feature_id\}/regenerate</ParamField>
+
+Always calls the feature plugin against the current state of the Market Data Layer. If the freshly fetched OHLCV data has a different fingerprint than the last stored version, a **new** `FeatureDataset` row is created, preserving full lineage history. If the data has not changed the existing dataset version is resolved and returned.
+
+<Note>
+  `regenerate` always invokes the plugin even if a cached version exists. Use this when you suspect the Market Data Layer has updated or revised historical bars (e.g. after a corporate action adjustment or data-vendor restatement) and want to ensure your stored features reflect the latest source data.
+</Note>
+
+**Request/Response:** Identical to `generate` — same body fields, same `FeatureGenerateResponse` shape.
+
+**Errors:** `404` if feature not found; `422` if the Market Data Layer returns empty OHLCV.
+
+```bash
+curl -X POST http://localhost:8000/api/v1/features/550e8400-e29b-41d4-a716-446655440000/regenerate \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "symbol": "AAPL",
+    "timeframe": "1d",
+    "start_date": "2023-01-01T00:00:00",
+    "end_date": "2024-01-01T00:00:00"
+  }'
+```
+
+---
+
+### List Historical Dataset Versions
+
+<ParamField path="GET" type="string">/api/v1/features/\{feature_id\}/versions</ParamField>
+
+Returns all previously computed `FeatureDataset` records for a feature definition, filtered to a specific symbol and timeframe, ordered by `created_at` ascending.
+
+#### Query Parameters
+
+<ParamField query="symbol" type="string" required>
+  Ticker symbol to filter versions by, e.g. `"AAPL"`.
+</ParamField>
+
+<ParamField query="timeframe" type="string">
+  Bar size to filter by. Default `"1d"`.
+</ParamField>
+
+**Response:** Array of `FeatureDatasetRead` objects ordered by `created_at`.
+
+**Errors:** `404 Feature not found`.
+
+<Tip>
+  Use this endpoint to audit the full computation lineage for a symbol. Each entry's `version_hash` traces back to the exact plugin parameters and source data fingerprint that produced it — essential for reproducing historical backtest results.
+</Tip>
+
+```bash
+curl "http://localhost:8000/api/v1/features/550e8400-e29b-41d4-a716-446655440000/versions?symbol=AAPL&timeframe=1d"
+```
+
+---
+
+## Plugin Discovery
+
+### List Available Feature Plugins
+
+<ParamField path="GET" type="string">/api/v1/features/plugins/available</ParamField>
+
+Returns the list of all plugin keys currently registered in the Feature Plugin Registry. These keys can be used as `plugin_key` when creating feature definitions.
+
+**Response:**
+
+```json
+{
+  "plugins": [
+    "technical.rsi",
+    "technical.atr",
+    "technical.macd",
+    "statistical.autocorr",
+    "news.sentiment",
+    "fundamental.pe_ratio"
+  ]
+}
+```
+
+<Note>
+  The returned keys are driven by the server-side plugin registry. If you have deployed custom plugins, they will appear here automatically without any frontend changes.
+</Note>
+
+```bash
+curl http://localhost:8000/api/v1/features/plugins/available
+```

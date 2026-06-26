@@ -1,0 +1,159 @@
+{
+  "projectType": "api-service",
+  "projectName": "Hedge Fund Backend",
+  "projectDescription": "A FastAPI-based quantitative research platform providing a full REST API for strategy development, feature engineering, ML model training, backtesting, signal generation, and AI-driven research orchestration.",
+  "theme": "luma",
+  "primaryColor": "#1A56DB",
+  "lightColor": "#EBF5FF",
+  "darkColor": "#0F3460",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "quickstart",
+              "architecture"
+            ]
+          },
+          {
+            "group": "Core Concepts",
+            "pages": [
+              "concepts/strategies",
+              "concepts/features",
+              "concepts/models",
+              "concepts/signals",
+              "concepts/backtesting",
+              "concepts/validation"
+            ]
+          },
+          {
+            "group": "Guides",
+            "pages": [
+              "guides/deployment",
+              "guides/configuration",
+              "guides/async-tasks",
+              "guides/plugins"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "API Reference",
+        "groups": [
+          {
+            "group": "Strategies",
+            "pages": [
+              "api/strategies",
+              "api/signals"
+            ]
+          },
+          {
+            "group": "Features & Models",
+            "pages": [
+              "api/features",
+              "api/models",
+              "api/experiments"
+            ]
+          },
+          {
+            "group": "Backtesting & Validation",
+            "pages": [
+              "api/backtests",
+              "api/validation"
+            ]
+          },
+          {
+            "group": "Intelligence & Tracking",
+            "pages": [
+              "api/agents",
+              "api/news",
+              "api/tracking"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "Full REST CRUD API for strategies, features, ML models, backtests, and experiments",
+    "Plugin architecture for features (technical, statistical, news), models (XGBoost, LightGBM, CatBoost, LSTM, Random Forest), signal generators, and backtest engines",
+    "Feature Store with SHA-256 content-hash versioning, S3/MinIO parquet persistence, and Redis caching",
+    "Model Training Engine with time-series cross-validation, Optuna hyperparameter tuning, and AutoML leaderboard",
+    "Backtest Engine supporting vectorbt and Backtrader adapters with 14+ performance/risk/trading metrics",
+    "Parameter sweep with Celery worker pool and ranked leaderboard",
+    "Walk-forward and CPCV strategy validation with MLflow experiment tracking",
+    "News sentiment pipeline using FinBERT for daily aggregated sentiment features",
+    "AI Research Agents that orchestrate the full research pipeline (feature discovery → model discovery → hyperparameter tuning → backtest → validation → governance) via natural language queries",
+    "Celery-backed asynchronous task queue for all long-running operations",
+    "Kafka/NATS event bus for inter-service communication with the Market Data Layer",
+    "Strategy promotion workflow to the Portfolio Construction Layer"
+  ],
+  "publicApiSurface": [
+    "GET /health",
+    "POST /api/v1/strategies",
+    "GET /api/v1/strategies",
+    "GET /api/v1/strategies/{id}",
+    "PATCH /api/v1/strategies/{id}",
+    "DELETE /api/v1/strategies/{id}",
+    "POST /api/v1/strategies/{id}/promote",
+    "POST /api/v1/strategies/{id}/demote",
+    "GET /api/v1/strategies/{id}/status",
+    "POST /api/v1/features",
+    "GET /api/v1/features",
+    "POST /api/v1/features/{id}/generate",
+    "POST /api/v1/features/{id}/regenerate",
+    "GET /api/v1/features/{id}/versions",
+    "GET /api/v1/features/plugins/available",
+    "POST /api/v1/models",
+    "GET /api/v1/models",
+    "POST /api/v1/models/{id}/train",
+    "POST /api/v1/models/{id}/train/async",
+    "POST /api/v1/models/tune",
+    "POST /api/v1/models/tune/async",
+    "POST /api/v1/models/automl",
+    "GET /api/v1/models/plugins/available",
+    "GET /api/v1/models/plugins/search-spaces",
+    "POST /api/v1/backtests",
+    "GET /api/v1/backtests",
+    "GET /api/v1/backtests/{id}",
+    "POST /api/v1/backtests/{id}/execute",
+    "POST /api/v1/backtests/{id}/execute/async",
+    "GET /api/v1/backtests/{id}/equity-curve",
+    "GET /api/v1/backtests/{id}/equity-curve/parquet",
+    "GET /api/v1/backtests/{id}/trades",
+    "GET /api/v1/backtests/{id}/trades/parquet",
+    "POST /api/v1/backtests/compare",
+    "GET /api/v1/backtests/engines/available",
+    "POST /api/v1/backtests/sweep",
+    "POST /api/v1/experiments",
+    "GET /api/v1/experiments",
+    "POST /api/v1/experiments/compare",
+    "POST /api/v1/signals",
+    "GET /api/v1/signals",
+    "POST /api/v1/signals/generate",
+    "POST /api/v1/signals/generate/async",
+    "POST /api/v1/signals/validate-rule-tree",
+    "GET /api/v1/signals/plugins/available",
+    "POST /api/v1/validation/walk-forward",
+    "POST /api/v1/validation/walk-forward/async",
+    "POST /api/v1/validation/cpcv",
+    "POST /api/v1/validation/cpcv/async",
+    "GET /api/v1/validation/strategies/{id}",
+    "POST /api/v1/news/score",
+    "POST /api/v1/news/aggregate",
+    "GET /api/v1/news/features",
+    "GET /api/v1/tracking/runs",
+    "GET /api/v1/tracking/runs/{run_id}",
+    "POST /api/v1/tracking/runs/compare",
+    "GET /api/v1/tracking/experiments",
+    "POST /api/v1/agents/research",
+    "POST /api/v1/agents/research/stream",
+    "POST /api/v1/agents/chat",
+    "GET /api/v1/agents/sessions/{id}",
+    "GET /api/v1/tasks/{task_id}"
+  ]
+}

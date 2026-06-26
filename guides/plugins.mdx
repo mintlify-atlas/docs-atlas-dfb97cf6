@@ -1,0 +1,325 @@
+---
+title: "Extend the Platform with Custom Plugins"
+sidebarTitle: "Plugins"
+description: "Add custom feature transforms, ML models, signal generators, and backtest engines to the Hedge Fund Backend using the plugin registry system."
+---
+
+The Hedge Fund Backend is built around a first-class plugin architecture that makes extending the platform a matter of dropping a single Python module into the right package. Every pluggable component — feature transforms, ML models, signal generators, and backtest engines — implements a thin abstract interface and registers itself with `@registry.register("plugin.key")` at import time. The core engine code never needs to be modified; as long as the new module is imported in the relevant package's `__init__.py`, the framework discovers and routes to it automatically.
+
+## Plugin Categories
+
+<CardGroup cols={2}>
+  <Card title="Feature Plugins" icon="chart-line">
+    Transform raw OHLCV and alternative data into named feature columns. Registered in `app/plugins/features/` and surfaced at `GET /features/plugins/available`.
+  </Card>
+  <Card title="Model Plugins" icon="brain">
+    Trainable predictive models: tree ensembles, neural networks, statistical models. Registered in `app/plugins/models/` and surfaced at `GET /models/plugins/available`.
+  </Card>
+  <Card title="Signal Plugins" icon="signal">
+    Convert model predictions into actionable trade signals (BUY / SELL / HOLD or +1 / 0 / -1). Registered in `app/plugins/signals/` and surfaced at `GET /signals/plugins/available`.
+  </Card>
+  <Card title="Backtest Engine Plugins" icon="flask">
+    Adapters over concrete backtesting libraries (vectorbt, Backtrader). Registered in `app/plugins/engines/`. Each engine receives prices and signals and returns a metrics dictionary.
+  </Card>
+</CardGroup>
+
+## Base Interfaces
+
+All plugins inherit from abstract base classes defined in `app/plugins/base.py`. You must implement every `@abstractmethod`; optional methods (`save`, `load`) have default `raise NotImplementedError` bodies.
+
+### `BaseFeature`
+
+```python
+from abc import ABC, abstractmethod
+from typing import Any
+import pandas as pd
+
+class BaseFeature(ABC):
+    key: str  # unique plugin identifier, e.g. "technical.rsi"
+
+    def __init__(self, **params: Any):
+        self.params = params
+
+    @abstractmethod
+    def compute(self, data: pd.DataFrame) -> pd.DataFrame:
+        """Return a DataFrame of one or more derived feature columns."""
+        raise NotImplementedError
+```
+
+`data` is always a standard OHLCV DataFrame with columns `open`, `high`, `low`, `close`, `volume`. The returned DataFrame's index must align with `data.index`.
+
+### `BaseModel`
+
+```python
+class BaseModel(ABC):
+    key: str  # e.g. "ml.xgboost"
+
+    def __init__(self, **params: Any):
+        self.params = params
+
+    @abstractmethod
+    def train(self, X: pd.DataFrame, y: pd.Series) -> None: ...
+
+    @abstractmethod
+    def predict(self, X: pd.DataFrame) -> pd.Series: ...
+
+    def save(self, path: str) -> None: ...
+
+    def load(self, path: str) -> None: ...
+```
+
+### `BaseSignalGenerator`
+
+```python
+class BaseSignalGenerator(ABC):
+    key: str  # e.g. "signal.threshold"
+
+    def __init__(self, **params: Any):
+        self.params = params
+
+    @abstractmethod
+    def generate(self, predictions: pd.DataFrame) -> pd.DataFrame:
+        """Return a DataFrame with a `signal` column (BUY/SELL/HOLD or +1/0/-1)."""
+        raise NotImplementedError
+```
+
+### `BaseBacktestEngine`
+
+```python
+class BaseBacktestEngine(ABC):
+    key: str  # e.g. "engine.vectorbt"
+
+    def __init__(self, **config: Any):
+        self.config = config
+
+    @abstractmethod
+    def run(self, prices: pd.DataFrame, signals: pd.DataFrame) -> dict:
+        """Execute the backtest and return trades, equity_curve, and metrics."""
+        raise NotImplementedError
+```
+
+## Writing a Feature Plugin
+
+The following example creates a new technical indicator — an **Exponential Moving Average crossover** — and registers it as `technical.ema_cross`. The implementation follows the exact same pattern as the built-in `RSIFeature` and `ATRFeature` plugins.
+
+```python
+# app/plugins/features/ema_cross.py
+import pandas as pd
+
+from app.plugins.base import BaseFeature
+from app.plugins.features import feature_registry
+
+
+@feature_registry.register("technical.ema_cross")
+class EMACrossFeature(BaseFeature):
+    """
+    Exponential Moving Average crossover signal.
+
+    Returns two columns:
+      ema_fast  — fast EMA of the close price
+      ema_slow  — slow EMA of the close price
+      ema_cross — +1 when fast > slow (bullish), -1 when fast < slow (bearish)
+
+    params:
+      fast  (int, default 12): Fast EMA period
+      slow  (int, default 26): Slow EMA period
+    """
+
+    def compute(self, data: pd.DataFrame) -> pd.DataFrame:
+        fast = self.params.get("fast", 12)
+        slow = self.params.get("slow", 26)
+
+        close = data["close"]
+        ema_fast = close.ewm(span=fast, adjust=False).mean()
+        ema_slow = close.ewm(span=slow, adjust=False).mean()
+        cross = (ema_fast > ema_slow).map({True: 1, False: -1})
+
+        return pd.DataFrame(
+            {"ema_fast": ema_fast, "ema_slow": ema_slow, "ema_cross": cross},
+            index=data.index,
+        )
+```
+
+Then add a single import to `app/plugins/features/__init__.py` so the class self-registers when the package is loaded:
+
+```python
+# app/plugins/features/__init__.py  (add one line)
+from app.plugins.features import ema_cross  # noqa: F401
+```
+
+## Writing a Model Plugin
+
+The following example wraps **scikit-learn's `Ridge` regressor** as a plugin, demonstrating the save/load contract using `joblib`:
+
+```python
+# app/plugins/models/ridge_model.py
+import pandas as pd
+
+from app.plugins.base import BaseModel
+from app.plugins.models import model_registry
+
+
+@model_registry.register("ml.ridge")
+class RidgeModel(BaseModel):
+    """
+    Ridge (L2-regularised) linear regression model.
+
+    params:
+      alpha (float, default 1.0): Regularisation strength
+    """
+
+    def __init__(self, **params):
+        super().__init__(**params)
+        self._model = None
+
+    def train(self, X: pd.DataFrame, y: pd.Series) -> None:
+        from sklearn.linear_model import Ridge
+
+        self._model = Ridge(alpha=self.params.get("alpha", 1.0))
+        self._model.fit(X, y)
+
+    def predict(self, X: pd.DataFrame) -> pd.Series:
+        if self._model is None:
+            raise RuntimeError("Model has not been trained or loaded yet")
+        return pd.Series(self._model.predict(X), index=X.index)
+
+    def save(self, path: str) -> None:
+        import joblib
+
+        if self._model is None:
+            raise RuntimeError("Nothing to save — model not trained")
+        joblib.dump(self._model, path)
+
+    def load(self, path: str) -> None:
+        import joblib
+
+        self._model = joblib.load(path)
+```
+
+Register it in `app/plugins/models/__init__.py`:
+
+```python
+from app.plugins.models import ridge_model  # noqa: F401
+```
+
+## Registering Plugins
+
+The `PluginRegistry` class lives in `app/plugins/registry.py` and is a generic, typed container:
+
+```python
+class PluginRegistry(Generic[PluginT]):
+    def register(self, key: str) -> Callable[[Type[PluginT]], Type[PluginT]]:
+        """Decorator — call at class definition time to add the plugin."""
+        ...
+
+    def get(self, key: str) -> Type[PluginT]:
+        """Retrieve a plugin class by its key; raises KeyError if not found."""
+        ...
+
+    def list_keys(self) -> list[str]:
+        """Return sorted list of all registered plugin keys."""
+        ...
+
+    def create(self, key: str, **params) -> PluginT:
+        """Instantiate a plugin by key, forwarding params to __init__."""
+        ...
+```
+
+Each plugin package's `__init__.py` creates a singleton registry and imports all plugin modules immediately after:
+
+```python
+# app/plugins/features/__init__.py
+from app.plugins.base import BaseFeature
+from app.plugins.registry import PluginRegistry
+
+feature_registry: PluginRegistry[BaseFeature] = PluginRegistry("feature")
+
+from app.plugins.features import (  # noqa: E402, F401
+    automated,
+    news_sentiment,
+    statistical,
+    technical,
+)
+```
+
+When Python imports `app.plugins.features`, the `@feature_registry.register(...)` decorators on each class body fire immediately, populating the registry before any route handler runs. The same pattern applies to models and signals:
+
+```python
+# app/plugins/models/__init__.py
+model_registry: PluginRegistry[BaseModel] = PluginRegistry("model")
+
+from app.plugins.models import (  # noqa: E402, F401
+    catboost_model, lightgbm_model, lstm_model,
+    random_forest_model, xgboost_model,
+)
+```
+
+```python
+# app/plugins/signals/__init__.py
+signal_registry: PluginRegistry[BaseSignalGenerator] = PluginRegistry("signal")
+
+from app.plugins.signals import (  # noqa: E402, F401
+    long_short, portfolio, ranking, threshold,
+)
+```
+
+## Built-in Plugins
+
+| Category | Plugin key | Description |
+|---|---|---|
+| **Feature** | `technical.rsi` | Relative Strength Index (Wilder's smoothing, default period 14) |
+| **Feature** | `technical.atr` | Average True Range (default period 14) |
+| **Feature** | `statistical.momentum` | Rate-of-change over a rolling window (`pct_change(window)`) |
+| **Feature** | `statistical.mean_reversion` | Distance from rolling mean in rolling std units |
+| **Feature** | `statistical.z_score` | Rolling z-score of any price column |
+| **Feature** | `statistical.hurst_exponent` | Hurst exponent via R/S analysis — detects trending vs mean-reverting regimes |
+| **Feature** | `statistical.volatility_regime` | Classifies rolling realised vol into low / mid / high regime labels |
+| **Feature** | `news.sentiment` | FinBERT-based news sentiment score (automated feature package) |
+| **Model** | `ml.xgboost` | XGBoost gradient-boosted trees (`XGBRegressor`) |
+| **Model** | `ml.lightgbm` | LightGBM gradient-boosted trees (`LGBMRegressor`) |
+| **Model** | `ml.catboost` | CatBoost gradient-boosted trees |
+| **Model** | `ml.random_forest` | Scikit-learn `RandomForestRegressor` |
+| **Model** | `ml.lstm` | PyTorch LSTM sequence model |
+| **Signal** | `signal.threshold` | Emits BUY/SELL/HOLD based on upper and lower prediction thresholds |
+| **Signal** | `signal.long_short` | Long-only, short-only, or long-short signal generation |
+| **Signal** | `signal.ranking` | Cross-sectional ranking of predictions across a universe |
+| **Signal** | `signal.portfolio` | Portfolio-level signal aggregation with position sizing |
+| **Engine** | `vectorbt` | [VectorBT](https://vectorbt.dev/) vectorised backtesting engine |
+| **Engine** | `backtrader` | [Backtrader](https://www.backtrader.com/) event-driven backtesting engine |
+
+## Discovery Endpoints
+
+The API exposes read-only endpoints that return the live list of registered plugin keys. These are populated at runtime from the registry singletons, so newly added plugins appear immediately without redeployment (as long as the module is imported):
+
+```bash
+# List all registered feature plugins
+GET /api/v1/features/plugins/available
+
+# List all registered model plugins
+GET /api/v1/models/plugins/available
+
+# List all registered signal generator plugins
+GET /api/v1/signals/plugins/available
+```
+
+Example response for `/models/plugins/available`:
+
+```json
+{
+  "plugins": [
+    "ml.catboost",
+    "ml.lightgbm",
+    "ml.lstm",
+    "ml.random_forest",
+    "ml.xgboost"
+  ]
+}
+```
+
+<Note>
+  Plugin keys must be **globally unique within each registry**. Attempting to register the same key twice raises a `ValueError` at startup:
+  ```
+  ValueError: Plugin key 'ml.xgboost' already registered in model
+  ```
+  Use a namespaced convention such as `vendor.category.name` (e.g. `acme.technical.macd_histogram`) to avoid collisions with built-in keys or other third-party plugins.
+</Note>

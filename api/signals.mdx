@@ -1,0 +1,718 @@
+---
+title: "Signals API — Signal Logic CRUD and Generation"
+sidebarTitle: "Signals"
+description: "REST endpoints for storing signal rule trees, generating BUY/SELL/HOLD signals from ML model predictions, and validating rule trees before execution."
+---
+
+The Signals API powers the transition from raw ML model predictions to actionable trading decisions. A `SignalLogic` record stores a **rule tree** — a recursive JSON structure of conditions and combinators produced by the visual Signal Builder UI. At generation time, the platform fetches OHLCV market data, runs the feature pipeline, invokes the model, and passes the resulting prediction DataFrame through the rule tree to emit per-bar `BUY`, `SELL`, or `HOLD` labels. Alternatively, a registered plugin key can replace the rule tree for fully custom signal generation logic. Both synchronous and Celery-backed asynchronous generation are supported.
+
+---
+
+## SignalLogic CRUD
+
+### Create Signal Logic
+
+`POST /api/v1/signals`
+
+Persists a new rule tree definition linked to an optional strategy. The `rule_tree` field must be a non-empty list of `RuleGroup` objects as produced by the Signal Builder UI. On success the record is immediately available for use in signal generation.
+
+<CodeGroup>
+```bash curl
+curl -X POST https://api.example.com/api/v1/signals \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "Momentum Long/Short Rules",
+    "description": "Buy on high prediction + positive sentiment; sell on low prediction",
+    "rule_tree": [
+      {
+        "action": "BUY",
+        "combinator": "AND",
+        "rules": [
+          {"field": "prediction", "operator": ">", "value": 0.65},
+          {"field": "sentiment",  "operator": ">", "value": 0.4}
+        ]
+      },
+      {
+        "action": "SELL",
+        "combinator": "AND",
+        "rules": [
+          {"field": "prediction", "operator": "<", "value": 0.35},
+          {"field": "sentiment",  "operator": "<", "value": -0.2}
+        ]
+      }
+    ],
+    "output_mode": "discrete",
+    "position_mode": "long_short",
+    "strategy_id": "d4e5f6a7-b8c9-0123-def0-234567890123"
+  }'
+```
+</CodeGroup>
+
+#### Request Body (`SignalLogicCreate`)
+
+<ParamField body="name" type="string" required>
+  Human-readable name for the signal logic. Maximum 255 characters. Indexed for fast lookup.
+</ParamField>
+
+<ParamField body="description" type="string">
+  Optional description explaining the signal hypothesis. Maximum 1000 characters.
+</ParamField>
+
+<ParamField body="rule_tree" type="RuleGroup[]" required>
+  Ordered list of `RuleGroup` objects. The rule engine evaluates groups top-to-bottom and returns the action of the **first matching group**. Each group contains an `action`, a `combinator`, and a list of `rules` (leaf conditions or nested branch nodes).
+
+  See the [Rule Tree Structure](#rule-tree-structure) section for the full schema.
+</ParamField>
+
+<ParamField body="output_mode" type="string" default='"discrete"'>
+  Controls how the rule engine emits signals.
+  - `"discrete"` — emits string labels `"BUY"`, `"SELL"`, or `"HOLD"`.
+  - `"numeric"` — emits `+1`, `-1`, or `0` respectively.
+</ParamField>
+
+<ParamField body="position_mode" type="string" default='"long_short"'>
+  Intended position-taking behaviour. Informational metadata consumed by the portfolio layer.
+  - `"long_only"` — only BUY signals are acted on.
+  - `"long_short"` — both BUY and SELL signals are acted on.
+  - `"portfolio"` — signal weight is managed at portfolio construction level.
+</ParamField>
+
+<ParamField body="strategy_id" type="uuid">
+  Optional UUID of the parent `Strategy`. When provided, this signal logic is scoped to that strategy and can be filtered by `strategy_id` on the list endpoint.
+</ParamField>
+
+#### Response — `201 Created`
+
+<ResponseField name="id" type="uuid">
+  Unique identifier of the created signal logic record.
+</ResponseField>
+
+<ResponseField name="name" type="string">
+  Signal logic name.
+</ResponseField>
+
+<ResponseField name="description" type="string | null">
+  Optional description.
+</ResponseField>
+
+<ResponseField name="rule_tree" type="RuleGroup[]">
+  The stored rule tree exactly as submitted.
+</ResponseField>
+
+<ResponseField name="output_mode" type="string">
+  `"discrete"` or `"numeric"`.
+</ResponseField>
+
+<ResponseField name="position_mode" type="string">
+  `"long_only"`, `"long_short"`, or `"portfolio"`.
+</ResponseField>
+
+<ResponseField name="strategy_id" type="uuid | null">
+  Linked strategy UUID, if provided.
+</ResponseField>
+
+<ResponseField name="version" type="integer">
+  Optimistic-concurrency version counter. Starts at `1`.
+</ResponseField>
+
+<ResponseField name="created_at" type="datetime">
+  ISO 8601 creation timestamp.
+</ResponseField>
+
+<ResponseField name="updated_at" type="datetime">
+  ISO 8601 last-update timestamp.
+</ResponseField>
+
+---
+
+### List Signal Logic
+
+`GET /api/v1/signals`
+
+Returns a paginated list of signal logic records. Optionally filter by `strategy_id` to retrieve only the rules associated with a particular strategy.
+
+<CodeGroup>
+```bash curl
+# All signal logic, first page
+curl "https://api.example.com/api/v1/signals?skip=0&limit=50"
+
+# Filtered by strategy
+curl "https://api.example.com/api/v1/signals?strategy_id=d4e5f6a7-b8c9-0123-def0-234567890123"
+```
+</CodeGroup>
+
+#### Query Parameters
+
+<ParamField query="strategy_id" type="uuid">
+  When provided, returns only signal logic records linked to this strategy UUID. When omitted, all records are returned subject to `skip`/`limit`.
+</ParamField>
+
+<ParamField query="skip" type="integer" default="0">
+  Number of records to skip for offset-based pagination.
+</ParamField>
+
+<ParamField query="limit" type="integer" default="100">
+  Maximum records to return per page.
+</ParamField>
+
+#### Response — `200 OK`
+
+Returns `list[SignalLogicRead]`. Each element has the same shape as the [Create Signal Logic](#create-signal-logic) response.
+
+---
+
+### Get Signal Logic
+
+`GET /api/v1/signals/{signal_id}`
+
+Retrieves a single signal logic record by its UUID.
+
+<CodeGroup>
+```bash curl
+curl https://api.example.com/api/v1/signals/e5f6a7b8-c9d0-1234-ef01-345678901234
+```
+</CodeGroup>
+
+#### Path Parameters
+
+<ParamField path="signal_id" type="uuid" required>
+  UUID of the signal logic record to retrieve.
+</ParamField>
+
+#### Response
+
+`200 OK` with `SignalLogicRead`. Returns `404 Not Found` with `{"detail": "SignalLogic not found"}` when no record exists for the given ID.
+
+---
+
+### Update Signal Logic
+
+`PATCH /api/v1/signals/{signal_id}`
+
+Partially updates a signal logic record. Only the fields present in the request body are modified.
+
+<CodeGroup>
+```bash curl
+curl -X PATCH https://api.example.com/api/v1/signals/e5f6a7b8-c9d0-1234-ef01-345678901234 \
+  -H "Content-Type: application/json" \
+  -d '{
+    "description": "Tightened prediction threshold to 0.70",
+    "rule_tree": [
+      {
+        "action": "BUY",
+        "combinator": "AND",
+        "rules": [
+          {"field": "prediction", "operator": ">", "value": 0.70},
+          {"field": "sentiment",  "operator": ">", "value": 0.4}
+        ]
+      }
+    ]
+  }'
+```
+</CodeGroup>
+
+#### Path Parameters
+
+<ParamField path="signal_id" type="uuid" required>
+  UUID of the signal logic record to update.
+</ParamField>
+
+#### Request Body (`SignalLogicUpdate` — all fields optional)
+
+<ParamField body="name" type="string">
+  Updated name.
+</ParamField>
+
+<ParamField body="description" type="string | null">
+  Updated description.
+</ParamField>
+
+<ParamField body="rule_tree" type="RuleGroup[]">
+  Full replacement rule tree. The entire tree is replaced — partial updates within the tree are not supported.
+</ParamField>
+
+<ParamField body="output_mode" type="string">
+  `"discrete"` or `"numeric"`.
+</ParamField>
+
+<ParamField body="position_mode" type="string">
+  `"long_only"`, `"long_short"`, or `"portfolio"`.
+</ParamField>
+
+<ParamField body="strategy_id" type="uuid | null">
+  Re-link or unlink the parent strategy.
+</ParamField>
+
+#### Response — `200 OK`
+
+Returns the updated `SignalLogicRead` object. Returns `404 Not Found` if the record does not exist.
+
+---
+
+### Delete Signal Logic
+
+`DELETE /api/v1/signals/{signal_id}`
+
+Permanently removes a signal logic record.
+
+<CodeGroup>
+```bash curl
+curl -X DELETE https://api.example.com/api/v1/signals/e5f6a7b8-c9d0-1234-ef01-345678901234
+```
+</CodeGroup>
+
+#### Path Parameters
+
+<ParamField path="signal_id" type="uuid" required>
+  UUID of the signal logic record to delete.
+</ParamField>
+
+#### Response
+
+`204 No Content` on success. `404 Not Found` if the record does not exist.
+
+<Warning>
+  Deleting a signal logic record that is currently referenced by a strategy's `signal_logic_id` will leave a dangling reference on the strategy. Update or clear the strategy's `signal_logic_id` before deleting the record.
+</Warning>
+
+---
+
+## Rule Tree Validation
+
+### Validate Rule Tree
+
+`POST /api/v1/signals/validate-rule-tree`
+
+Dry-runs a rule tree against a synthetic single-row DataFrame to catch field name typos, unsupported operators, and structural errors **before** wiring the rule tree to a live model. No database writes occur. This endpoint is intended for use by the Signal Builder UI to provide instant feedback during rule authoring.
+
+<CodeGroup>
+```bash curl
+curl -X POST https://api.example.com/api/v1/signals/validate-rule-tree \
+  -H "Content-Type: application/json" \
+  -d '{
+    "rule_tree": [
+      {
+        "action": "BUY",
+        "combinator": "AND",
+        "rules": [
+          {"field": "prediction", "operator": ">", "value": 0.65},
+          {"field": "sentiment",  "operator": ">", "value": 0.4}
+        ]
+      },
+      {
+        "action": "SELL",
+        "combinator": "OR",
+        "rules": [
+          {"field": "prediction", "operator": "<", "value": 0.35},
+          {"field": "rsi_14",     "operator": ">", "value": 70}
+        ]
+      }
+    ],
+    "sample_fields": ["prediction", "sentiment", "rsi_14"]
+  }'
+```
+</CodeGroup>
+
+#### Request Body
+
+<ParamField body="rule_tree" type="RuleGroup[]" required>
+  The rule tree to validate. Must be a non-empty list. Returns `422 Unprocessable Entity` if empty.
+</ParamField>
+
+<ParamField body="sample_fields" type="string[]" default='["prediction"]'>
+  List of field names that will be present in the real feature DataFrame at generation time. The validator builds a synthetic row with `0.0` for each field and exercises every branch. If a rule references a field not in `sample_fields`, validation will report a `KeyError`.
+</ParamField>
+
+#### Response — `200 OK`
+
+<ResponseField name="valid" type="boolean">
+  `true` when the rule tree evaluated against the synthetic sample without any errors.
+</ResponseField>
+
+<ResponseField name="errors" type="string[]">
+  List of error messages encountered during evaluation. Empty when `valid` is `true`. Contains `KeyError` messages for unknown fields and `ValueError` messages for unsupported operator/value combinations.
+</ResponseField>
+
+<ResponseField name="rule_group_count" type="integer">
+  Number of top-level rule groups in the submitted tree. Useful for confirming the parser read the structure correctly.
+</ResponseField>
+
+<Expandable title="Example response — valid">
+```json
+{
+  "valid": true,
+  "errors": [],
+  "rule_group_count": 2
+}
+```
+</Expandable>
+
+<Expandable title="Example response — invalid (unknown field)">
+```json
+{
+  "valid": false,
+  "errors": ["'rsi_14'"],
+  "rule_group_count": 2
+}
+```
+</Expandable>
+
+<Tip>
+  Always pass the complete set of feature column names your strategy uses as `sample_fields`. The validator treats each as a `float` column initialised to `0.0`, which exercises threshold comparisons at the boundary between signal regions.
+</Tip>
+
+---
+
+## Rule Tree Structure
+
+The rule engine supports a recursive tree of **leaf conditions** and **branch combinators** inside each top-level `RuleGroup`.
+
+### RuleGroup (top-level)
+
+Each entry in the `rule_tree` array is a `RuleGroup`. The engine evaluates groups in declaration order and returns the `action` of the **first group whose conditions are all satisfied**. If no group matches, the bar receives a `HOLD` signal.
+
+<ParamField body="action" type="string" required>
+  Signal to emit when this group matches. One of `"BUY"`, `"SELL"`, `"HOLD"`.
+</ParamField>
+
+<ParamField body="combinator" type="string" required>
+  How to combine the child `rules`. `"AND"` requires all rules to pass; `"OR"` requires at least one.
+</ParamField>
+
+<ParamField body="rules" type="LeafRule[] | BranchRule[]" required>
+  Ordered list of conditions. Each element is either a leaf condition or a nested branch node.
+</ParamField>
+
+### LeafRule (leaf condition)
+
+<ParamField body="field" type="string" required>
+  Column name in the feature DataFrame (e.g. `"prediction"`, `"rsi_14"`, `"sentiment"`).
+</ParamField>
+
+<ParamField body="operator" type="string" required>
+  Comparison operator. One of `">"`, `"<"`, `">="`, `"<="`, `"=="`, `"!="`.
+</ParamField>
+
+<ParamField body="value" type="float | string" required>
+  Right-hand side of the comparison. Numeric for most feature fields; string for categorical columns.
+</ParamField>
+
+### BranchRule (nested combinator)
+
+<ParamField body="combinator" type="string" required>
+  `"AND"` or `"OR"` — applied to the child `rules` list.
+</ParamField>
+
+<ParamField body="rules" type="LeafRule[] | BranchRule[]" required>
+  Recursively nested conditions.
+</ParamField>
+
+<Expandable title="Full rule tree example — multi-condition long/short strategy">
+```json
+[
+  {
+    "action": "BUY",
+    "combinator": "AND",
+    "rules": [
+      {"field": "prediction", "operator": ">", "value": 0.65},
+      {
+        "combinator": "OR",
+        "rules": [
+          {"field": "sentiment",  "operator": ">", "value": 0.40},
+          {"field": "momentum_5", "operator": ">", "value": 0.02}
+        ]
+      }
+    ]
+  },
+  {
+    "action": "SELL",
+    "combinator": "AND",
+    "rules": [
+      {"field": "prediction", "operator": "<",  "value": 0.35},
+      {"field": "rsi_14",     "operator": ">",  "value": 70.0},
+      {"field": "sentiment",  "operator": "<=", "value": 0.0}
+    ]
+  },
+  {
+    "action": "HOLD",
+    "combinator": "AND",
+    "rules": [
+      {"field": "prediction", "operator": ">=", "value": 0.35},
+      {"field": "prediction", "operator": "<=", "value": 0.65}
+    ]
+  }
+]
+```
+</Expandable>
+
+---
+
+## Signal Generation
+
+### Generate Signals (Synchronous)
+
+`POST /api/v1/signals/generate`
+
+Runs the full signal generation pipeline end-to-end and returns the results synchronously. The pipeline:
+1. Loads the specified `MLModel` and `Feature` records from the database.
+2. Fetches OHLCV market data for the `symbol`/`timeframe`/date range via the market data client.
+3. Runs the `FeaturePipeline` to compute and join all feature columns.
+4. Invokes the model to produce a prediction series.
+5. Evaluates the rule tree (or plugin) against the predictions to produce per-bar signals.
+6. Returns a statistical summary and a 20-row preview.
+
+<Note>
+  You must supply **either** `signal_logic_id` **or** `plugin_key` — not both, and not neither. Violating this constraint returns `422 Unprocessable Entity`.
+</Note>
+
+<CodeGroup>
+```bash curl — rule tree mode
+curl -X POST https://api.example.com/api/v1/signals/generate \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model_id":        "c3d4e5f6-a7b8-9012-cdef-123456789012",
+    "feature_ids": [
+      "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+      "b2c3d4e5-f6a7-8901-bcde-f12345678901"
+    ],
+    "signal_logic_id": "e5f6a7b8-c9d0-1234-ef01-345678901234",
+    "symbol":          "AAPL",
+    "timeframe":       "1d",
+    "start_date":      "2024-01-01T00:00:00Z",
+    "end_date":        "2024-10-31T00:00:00Z",
+    "target_horizon":  1
+  }'
+```
+
+```bash curl — plugin mode
+curl -X POST https://api.example.com/api/v1/signals/generate \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model_id":    "c3d4e5f6-a7b8-9012-cdef-123456789012",
+    "feature_ids": ["a1b2c3d4-e5f6-7890-abcd-ef1234567890"],
+    "plugin_key":  "threshold_classifier",
+    "plugin_params": {"buy_threshold": 0.6, "sell_threshold": 0.4},
+    "symbol":      "MSFT",
+    "timeframe":   "1h",
+    "start_date":  "2024-06-01T00:00:00Z",
+    "end_date":    "2024-09-30T00:00:00Z"
+  }'
+```
+</CodeGroup>
+
+#### Request Body (`SignalGenerateRequest`)
+
+<ParamField body="model_id" type="uuid" required>
+  UUID of the trained `MLModel` to use for generating predictions.
+</ParamField>
+
+<ParamField body="feature_ids" type="uuid[]" required>
+  List of `Feature` UUIDs whose computed columns will form the model input DataFrame. All IDs must exist; a single missing ID returns `404`.
+</ParamField>
+
+<ParamField body="signal_logic_id" type="uuid">
+  UUID of the `SignalLogic` record whose rule tree converts predictions to signals. **Mutually exclusive with `plugin_key`.**
+</ParamField>
+
+<ParamField body="plugin_key" type="string">
+  Key of a registered signal generator plugin to use instead of a rule tree. Retrieve available keys from [`GET /api/v1/signals/plugins/available`](#list-signal-plugins). **Mutually exclusive with `signal_logic_id`.**
+</ParamField>
+
+<ParamField body="plugin_params" type="object" default="{}">
+  Key-value parameters forwarded to the plugin at generation time. Ignored when `signal_logic_id` is used.
+</ParamField>
+
+<ParamField body="symbol" type="string" required>
+  Ticker symbol to generate signals for (e.g. `"AAPL"`, `"BTC-USD"`).
+</ParamField>
+
+<ParamField body="timeframe" type="string" default='"1d"'>
+  Candle resolution. Must match the timeframe the features were designed for.
+</ParamField>
+
+<ParamField body="start_date" type="datetime" required>
+  ISO 8601 start of the generation window (inclusive).
+</ParamField>
+
+<ParamField body="end_date" type="datetime" required>
+  ISO 8601 end of the generation window (inclusive).
+</ParamField>
+
+<ParamField body="target_horizon" type="integer" default="1">
+  Forward-looking prediction horizon in bars. Passed to the Celery task for async generation; informational for synchronous calls.
+</ParamField>
+
+#### Response — `200 OK` (`SignalGenerateResponse`)
+
+<ResponseField name="signal_logic_id" type="uuid | null">
+  The `signal_logic_id` echoed from the request. `null` when a plugin was used.
+</ResponseField>
+
+<ResponseField name="plugin_key" type="string | null">
+  The `plugin_key` echoed from the request. `null` when a rule tree was used.
+</ResponseField>
+
+<ResponseField name="model_id" type="uuid">
+  UUID of the model that generated the predictions.
+</ResponseField>
+
+<ResponseField name="symbol" type="string">
+  Ticker symbol echoed from the request.
+</ResponseField>
+
+<ResponseField name="metadata" type="object">
+  Pipeline metadata returned by the signal engine (e.g. model version, feature pipeline hashes).
+</ResponseField>
+
+<ResponseField name="summary" type="object">
+  Aggregate signal statistics over the full date range.
+
+  <Expandable title="Summary fields">
+    <ResponseField name="summary.total_bars" type="integer">
+      Total number of bars (candles) processed.
+    </ResponseField>
+
+    <ResponseField name="summary.buy_count" type="integer">
+      Number of bars where the emitted signal was `BUY` (or `+1` in numeric mode).
+    </ResponseField>
+
+    <ResponseField name="summary.sell_count" type="integer">
+      Number of bars where the emitted signal was `SELL` (or `-1`).
+    </ResponseField>
+
+    <ResponseField name="summary.hold_count" type="integer">
+      Number of bars where the emitted signal was `HOLD` (or `0`).
+    </ResponseField>
+
+    <ResponseField name="summary.signal_rate" type="float">
+      Fraction of bars with a non-HOLD signal: `(buy_count + sell_count) / total_bars`. Rounded to 4 decimal places.
+    </ResponseField>
+  </Expandable>
+</ResponseField>
+
+<ResponseField name="preview" type="object[]">
+  First 20 rows of the joined prediction + signal DataFrame. Each record contains at minimum a timestamp, the model prediction value, and the resulting signal label.
+</ResponseField>
+
+<Expandable title="Example response">
+```json
+{
+  "signal_logic_id": "e5f6a7b8-c9d0-1234-ef01-345678901234",
+  "plugin_key": null,
+  "model_id": "c3d4e5f6-a7b8-9012-cdef-123456789012",
+  "symbol": "AAPL",
+  "metadata": {
+    "model_version": 3,
+    "feature_pipeline_hash": "a3f9c1d2",
+    "rule_groups_evaluated": 2
+  },
+  "summary": {
+    "total_bars": 211,
+    "buy_count": 87,
+    "sell_count": 54,
+    "hold_count": 70,
+    "signal_rate": 0.6730
+  },
+  "preview": [
+    {"date": "2024-01-02", "prediction": 0.712, "signal": "BUY"},
+    {"date": "2024-01-03", "prediction": 0.681, "signal": "BUY"},
+    {"date": "2024-01-04", "prediction": 0.498, "signal": "HOLD"},
+    {"date": "2024-01-05", "prediction": 0.312, "signal": "SELL"}
+  ]
+}
+```
+</Expandable>
+
+---
+
+### Generate Signals (Asynchronous)
+
+`POST /api/v1/signals/generate/async`
+
+Dispatches signal generation as a Celery background task and immediately returns a `task_id`. Use the task ID to poll your Celery result backend for completion status. This endpoint accepts **exactly the same request body** as the synchronous `POST /api/v1/signals/generate`.
+
+<CodeGroup>
+```bash curl
+curl -X POST https://api.example.com/api/v1/signals/generate/async \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model_id":        "c3d4e5f6-a7b8-9012-cdef-123456789012",
+    "feature_ids":     ["a1b2c3d4-e5f6-7890-abcd-ef1234567890"],
+    "signal_logic_id": "e5f6a7b8-c9d0-1234-ef01-345678901234",
+    "symbol":          "NVDA",
+    "timeframe":       "1d",
+    "start_date":      "2020-01-01T00:00:00Z",
+    "end_date":        "2024-10-31T00:00:00Z"
+  }'
+```
+</CodeGroup>
+
+#### Request Body
+
+Identical to [`SignalGenerateRequest`](#generate-signals-synchronous) — see the synchronous endpoint for full parameter documentation.
+
+#### Response — `200 OK`
+
+<ResponseField name="task_id" type="string">
+  Celery task ID. Poll your result backend (e.g. Redis) or a task-status endpoint to check completion.
+</ResponseField>
+
+<ResponseField name="status" type="string">
+  Always `"PENDING"` immediately after dispatch.
+</ResponseField>
+
+<Expandable title="Example response">
+```json
+{
+  "task_id": "3b4c5d6e-7f8a-9012-bcde-f01234567890",
+  "status": "PENDING"
+}
+```
+</Expandable>
+
+<Tip>
+  Use the async endpoint for large date ranges or high-frequency timeframes (e.g. `1m` over multiple years) where the synchronous pipeline would exceed request timeout limits.
+</Tip>
+
+---
+
+### List Signal Plugins
+
+`GET /api/v1/signals/plugins/available`
+
+Returns the keys of all registered signal generator plugins. Plugin keys can be passed as the `plugin_key` parameter in signal generation requests as an alternative to a persisted rule tree.
+
+<CodeGroup>
+```bash curl
+curl https://api.example.com/api/v1/signals/plugins/available
+```
+</CodeGroup>
+
+#### Response — `200 OK`
+
+<ResponseField name="plugins" type="string[]">
+  Array of plugin key strings registered in the `signal_registry`. Each key uniquely identifies a plugin class that implements the signal generation interface.
+</ResponseField>
+
+<Expandable title="Example response">
+```json
+{
+  "plugins": [
+    "threshold_classifier",
+    "quantile_breakout",
+    "ml_softmax_topk",
+    "sentiment_overlay"
+  ]
+}
+```
+</Expandable>
+
+---
+
+## Error Reference
+
+| Status | Condition |
+|---|---|
+| `404 Not Found` | `SignalLogic`, `MLModel`, or one or more `Feature` IDs do not exist. |
+| `422 Unprocessable Entity` | `rule_tree` is empty on validate; both or neither of `signal_logic_id`/`plugin_key` provided on generate; no OHLCV data returned for the requested range. |
+| `204 No Content` | Successful deletion — no response body. |

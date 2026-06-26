@@ -1,0 +1,758 @@
+---
+title: "Backtests API — Execution, Results, and Parameter Sweeps"
+sidebarTitle: "Backtests"
+description: "REST endpoints for configuring and running backtests with vectorbt or Backtrader, downloading equity curves and trade lists, comparing runs, and sweeping parameters."
+---
+
+The Backtests API is the computational core of the Hedge Fund platform. A backtest ties a trading strategy to a specific engine (vectorbt or Backtrader), an execution configuration (capital, commission, slippage, signal logic), and a date range. Once created, a backtest can be triggered synchronously for immediate results or dispatched to the Celery worker pool for non-blocking execution. After a run completes, the API surfaces structured performance, risk, and trading metrics, downloadable equity curves and trade lists, side-by-side multi-run comparison, and full grid-search parameter sweeps — all against a single persistent database record that advances through `pending → running → completed` (or `failed`).
+
+---
+
+## CRUD
+
+### Create a Backtest
+
+<br />
+
+`POST /api/v1/backtests`
+
+Creates a new backtest configuration record in `pending` status. The record is not executed until you call `/execute`. Returns the persisted `BacktestRead` object with a generated UUID you use in every subsequent call.
+
+#### Request Body
+
+<ParamField body="strategy_id" type="uuid" required>
+  UUID of the strategy this backtest is attached to. The strategy must already exist.
+</ParamField>
+
+<ParamField body="engine" type="string" default="vectorbt">
+  Execution engine. One of `"vectorbt"` or `"backtrader"`. Use `GET /engines/available` to confirm which engines are registered on this deployment.
+</ParamField>
+
+<ParamField body="initial_capital" type="float" default="100000.0">
+  Starting portfolio value in base currency units (e.g. USD).
+</ParamField>
+
+<ParamField body="commission" type="float" default="0.0005">
+  Per-trade commission as a fraction of notional (e.g. `0.0005` = 5 bps).
+</ParamField>
+
+<ParamField body="slippage" type="float" default="0.0005">
+  Per-trade slippage as a fraction of price, applied symmetrically on entry and exit.
+</ParamField>
+
+<ParamField body="config" type="BacktestRunConfig" required>
+  Full execution configuration. All fields below live inside this object.
+
+  <Expandable title="BacktestRunConfig fields">
+    <ParamField body="symbol" type="string" required>
+      Ticker or instrument identifier (e.g. `"AAPL"`, `"BTC-USD"`).
+    </ParamField>
+
+    <ParamField body="timeframe" type="string" default="1d">
+      Bar size. Examples: `"1m"`, `"5m"`, `"1h"`, `"1d"`.
+    </ParamField>
+
+    <ParamField body="start_date" type="datetime" required>
+      Inclusive start of the simulation window. ISO-8601 format: `"2020-01-01T00:00:00"`.
+    </ParamField>
+
+    <ParamField body="end_date" type="datetime" required>
+      Exclusive end of the simulation window. ISO-8601 format: `"2024-01-01T00:00:00"`.
+    </ParamField>
+
+    <ParamField body="feature_ids" type="list[uuid]">
+      Optional list of feature UUIDs to feed into signal generation. Defaults to empty.
+    </ParamField>
+
+    <ParamField body="model_id" type="uuid">
+      Optional UUID of a trained model to use for signal generation.
+    </ParamField>
+
+    <ParamField body="signal_logic_id" type="uuid">
+      Optional UUID of a saved signal-logic definition.
+    </ParamField>
+
+    <ParamField body="signal_plugin_key" type="string">
+      Key of a signal plugin registered in the plugin registry (e.g. `"crossover_signal"`).
+    </ParamField>
+
+    <ParamField body="signal_plugin_params" type="dict">
+      Parameter dict passed directly to the signal plugin constructor.
+    </ParamField>
+
+    <ParamField body="bars_per_year" type="int" default="252">
+      Used for annualising metrics. `252` for daily bars, `52` for weekly, `12` for monthly.
+    </ParamField>
+
+    <ParamField body="risk_free_rate" type="float" default="0.0">
+      Annualised risk-free rate as a fraction (e.g. `0.05` for 5%). Used in Sharpe/Sortino calculation.
+    </ParamField>
+
+    <ParamField body="size_type" type="string" default="percent">
+      Position sizing mode. One of `"percent"` (fraction of capital), `"shares"` (fixed share count), or `"signal_weight"` (use the raw signal value as position weight).
+    </ParamField>
+  </Expandable>
+</ParamField>
+
+#### Response — `BacktestRead`
+
+<ResponseField name="id" type="uuid">
+  Unique identifier for this backtest record.
+</ResponseField>
+
+<ResponseField name="strategy_id" type="uuid">
+  Strategy this backtest belongs to.
+</ResponseField>
+
+<ResponseField name="engine" type="string">
+  Engine selected for this run (`"vectorbt"` or `"backtrader"`).
+</ResponseField>
+
+<ResponseField name="status" type="string">
+  Lifecycle status. One of `"pending"`, `"running"`, `"completed"`, `"failed"`.
+</ResponseField>
+
+<ResponseField name="initial_capital" type="float">
+  Starting capital as persisted.
+</ResponseField>
+
+<ResponseField name="commission" type="float">
+  Per-trade commission fraction.
+</ResponseField>
+
+<ResponseField name="slippage" type="float">
+  Per-trade slippage fraction.
+</ResponseField>
+
+<ResponseField name="config" type="dict">
+  The `BacktestRunConfig` stored as JSONB.
+</ResponseField>
+
+<ResponseField name="metrics" type="dict">
+  Empty at creation time; populated after a successful execution.
+</ResponseField>
+
+<ResponseField name="trades_uri" type="string | null">
+  Storage URI for the trades parquet artifact. `null` until completed.
+</ResponseField>
+
+<ResponseField name="equity_curve_uri" type="string | null">
+  Storage URI for the equity-curve parquet artifact. `null` until completed.
+</ResponseField>
+
+<ResponseField name="created_at" type="datetime">
+  ISO-8601 creation timestamp.
+</ResponseField>
+
+<ResponseField name="updated_at" type="datetime">
+  ISO-8601 last-update timestamp.
+</ResponseField>
+
+```bash
+curl -X POST https://api.example.com/api/v1/backtests \
+  -H "Content-Type: application/json" \
+  -d '{
+    "strategy_id": "a1b2c3d4-0000-0000-0000-000000000001",
+    "engine": "vectorbt",
+    "initial_capital": 100000.0,
+    "commission": 0.0005,
+    "slippage": 0.0005,
+    "config": {
+      "symbol": "AAPL",
+      "timeframe": "1d",
+      "start_date": "2020-01-01T00:00:00",
+      "end_date": "2024-01-01T00:00:00",
+      "signal_plugin_key": "crossover_signal",
+      "signal_plugin_params": {"fast_period": 10, "slow_period": 50},
+      "bars_per_year": 252,
+      "risk_free_rate": 0.04,
+      "size_type": "percent"
+    }
+  }'
+```
+
+---
+
+### List Backtests
+
+`GET /api/v1/backtests`
+
+Returns a paginated list of backtest records. Optionally filter to a single strategy.
+
+#### Query Parameters
+
+<ParamField query="strategy_id" type="uuid">
+  When provided, only backtests belonging to this strategy are returned.
+</ParamField>
+
+<ParamField query="skip" type="int" default="0">
+  Number of records to skip (offset-based pagination).
+</ParamField>
+
+<ParamField query="limit" type="int" default="100">
+  Maximum records to return.
+</ParamField>
+
+**Response** — `list[BacktestRead]` (same schema as the create response).
+
+```bash
+# All backtests for a strategy
+curl "https://api.example.com/api/v1/backtests?strategy_id=a1b2c3d4-0000-0000-0000-000000000001&limit=20"
+```
+
+---
+
+### Get a Backtest
+
+`GET /api/v1/backtests/{backtest_id}`
+
+Retrieves a single backtest by ID. When `status` is `"completed"`, the response includes the `structured_metrics` block with typed sub-objects for performance, risk, and trading statistics (see [Structured Metrics](#structured-metrics) below).
+
+#### Path Parameters
+
+<ParamField path="backtest_id" type="uuid" required>
+  UUID of the backtest to retrieve.
+</ParamField>
+
+**Response** — `BacktestResultResponse` (superset of `BacktestRead`, adds `structured_metrics`).
+
+---
+
+### Update a Backtest
+
+`PATCH /api/v1/backtests/{backtest_id}`
+
+Partially updates a backtest record. Intended primarily for administrative corrections; normal lifecycle transitions happen automatically during execution.
+
+#### Path Parameters
+
+<ParamField path="backtest_id" type="uuid" required>
+  UUID of the backtest to update.
+</ParamField>
+
+#### Request Body
+
+<ParamField body="status" type="string">
+  Override the status string (e.g. to reset a stuck `"running"` record back to `"pending"`).
+</ParamField>
+
+<ParamField body="metrics" type="dict">
+  Replace the stored flat metrics dict.
+</ParamField>
+
+<ParamField body="trades_uri" type="string">
+  Update the trades artifact storage URI.
+</ParamField>
+
+<ParamField body="equity_curve_uri" type="string">
+  Update the equity-curve artifact storage URI.
+</ParamField>
+
+**Response** — `BacktestRead`.
+
+---
+
+### Delete a Backtest
+
+`DELETE /api/v1/backtests/{backtest_id}`
+
+Permanently deletes the backtest record. Artifact files stored at `trades_uri` and `equity_curve_uri` are **not** automatically removed from object storage; clean those up separately if needed.
+
+#### Path Parameters
+
+<ParamField path="backtest_id" type="uuid" required>
+  UUID of the backtest to delete.
+</ParamField>
+
+**Response** — `204 No Content`.
+
+---
+
+## Execution
+
+### Execute a Backtest
+
+`POST /api/v1/backtests/{backtest_id}/execute`
+
+Triggers the full backtest pipeline against the configuration stored in the record. Supports both synchronous and asynchronous modes via the `async_mode` flag.
+
+<Warning>
+  Returns `409 Conflict` if the backtest is already in `"running"` status. Check `GET /api/v1/backtests/{backtest_id}` first if you are unsure.
+</Warning>
+
+#### Path Parameters
+
+<ParamField path="backtest_id" type="uuid" required>
+  UUID of the backtest to execute.
+</ParamField>
+
+#### Request Body
+
+<ParamField body="async_mode" type="bool" default="false">
+  When `false` (default), the request blocks until the backtest completes and returns the full `BacktestResultResponse` including `structured_metrics`. When `true`, the run is dispatched to Celery and the endpoint immediately returns a `task_id` and `"PENDING"` status. Poll `GET /api/v1/tasks/{task_id}` for the result.
+</ParamField>
+
+#### Sync Response — `BacktestResultResponse`
+
+<ResponseField name="id" type="uuid">Backtest UUID.</ResponseField>
+<ResponseField name="strategy_id" type="uuid">Parent strategy UUID.</ResponseField>
+<ResponseField name="engine" type="string">Engine used (`"vectorbt"` or `"backtrader"`).</ResponseField>
+<ResponseField name="status" type="string">`"completed"` on success, `"failed"` if the engine raised an error.</ResponseField>
+<ResponseField name="metrics" type="dict">Flat metrics dict with prefixed keys (e.g. `perf_sharpe_ratio`, `risk_max_drawdown`).</ResponseField>
+<ResponseField name="structured_metrics" type="BacktestMetricsSummary | null">
+  Typed breakdown of the flat `metrics` dict. Only present when `status == "completed"`. See [Structured Metrics](#structured-metrics).
+</ResponseField>
+<ResponseField name="equity_curve_uri" type="string">Storage URI of the equity-curve artifact.</ResponseField>
+<ResponseField name="trades_uri" type="string">Storage URI of the trades artifact.</ResponseField>
+<ResponseField name="created_at" type="datetime">Creation timestamp.</ResponseField>
+<ResponseField name="updated_at" type="datetime">Completion timestamp.</ResponseField>
+
+#### Async Response
+
+```json
+{
+  "task_id": "8f14e45f-ceea-467a-a866-4bf53c4540b2",
+  "status": "PENDING"
+}
+```
+
+```bash
+# Synchronous run — blocks until complete
+curl -X POST https://api.example.com/api/v1/backtests/f47ac10b-58cc-4372-a567-0e02b2c3d479/execute \
+  -H "Content-Type: application/json" \
+  -d '{"async_mode": false}'
+
+# Asynchronous — returns task_id immediately
+curl -X POST https://api.example.com/api/v1/backtests/f47ac10b-58cc-4372-a567-0e02b2c3d479/execute \
+  -H "Content-Type: application/json" \
+  -d '{"async_mode": true}'
+```
+
+---
+
+### Execute Async (dedicated endpoint)
+
+`POST /api/v1/backtests/{backtest_id}/execute/async`
+
+Convenience endpoint that always dispatches execution to the Celery worker pool — equivalent to calling `/execute` with `async_mode: true`. Returns `409` if the backtest is already running.
+
+#### Path Parameters
+
+<ParamField path="backtest_id" type="uuid" required>
+  UUID of the backtest to execute asynchronously.
+</ParamField>
+
+**Response**
+
+```json
+{
+  "task_id": "3e4d5f6a-0000-0000-0000-000000000099",
+  "status": "PENDING"
+}
+```
+
+<Tip>
+  Poll `GET /api/v1/tasks/{task_id}` to check worker progress. When the task succeeds, retrieve the full result from `GET /api/v1/backtests/{backtest_id}`.
+</Tip>
+
+---
+
+### List Available Engines
+
+`GET /api/v1/backtests/engines/available`
+
+Returns the list of backtest engines currently registered in the engine registry on this deployment.
+
+**Response**
+
+```json
+{
+  "engines": ["vectorbt", "backtrader"]
+}
+```
+
+---
+
+## Results
+
+All four result endpoints below require the backtest to be in `"completed"` status and to have non-null artifact URIs. They return `404` if the backtest ID does not exist and `409` if the backtest is not yet completed or the result artifacts are missing.
+
+<Warning>
+  Result endpoints return `409 Conflict` when called on a backtest that has not yet completed. Ensure `status == "completed"` (via `GET /api/v1/backtests/{backtest_id}`) before requesting artifacts.
+</Warning>
+
+### Get Equity Curve (JSON)
+
+`GET /api/v1/backtests/{backtest_id}/equity-curve`
+
+Returns the full equity curve as a JSON array of `{date, equity}` objects — one record per bar.
+
+<ParamField path="backtest_id" type="uuid" required>UUID of a completed backtest.</ParamField>
+
+**Response**
+
+```json
+[
+  {"date": "2020-01-02", "equity": 100000.0},
+  {"date": "2020-01-03", "equity": 100412.5},
+  {"date": "2020-01-06", "equity": 101093.8}
+]
+```
+
+---
+
+### Download Equity Curve (Parquet)
+
+`GET /api/v1/backtests/{backtest_id}/equity-curve/parquet`
+
+Streams the equity curve as an Apache Parquet file with a date index and an `equity` column. The response has `Content-Disposition: attachment; filename=equity_{backtest_id}.parquet`.
+
+<ParamField path="backtest_id" type="uuid" required>UUID of a completed backtest.</ParamField>
+
+```bash
+curl -O "https://api.example.com/api/v1/backtests/f47ac10b-58cc-4372-a567-0e02b2c3d479/equity-curve/parquet"
+```
+
+---
+
+### Get Trade List (JSON)
+
+`GET /api/v1/backtests/{backtest_id}/trades`
+
+Returns the complete list of closed trades as a JSON array. Each object contains at minimum `pnl`, `return_pct`, and `side` columns as recorded by the engine adapter.
+
+<ParamField path="backtest_id" type="uuid" required>UUID of a completed backtest.</ParamField>
+
+**Response**
+
+```json
+[
+  {"entry_date": "2020-01-02", "exit_date": "2020-01-10", "side": "long", "pnl": 412.5, "return_pct": 0.00413},
+  {"entry_date": "2020-02-03", "exit_date": "2020-02-14", "side": "long", "pnl": -218.0, "return_pct": -0.00218}
+]
+```
+
+---
+
+### Download Trade List (Parquet)
+
+`GET /api/v1/backtests/{backtest_id}/trades/parquet`
+
+Streams the trade list as a Parquet file (no index). The response has `Content-Disposition: attachment; filename=trades_{backtest_id}.parquet`.
+
+<ParamField path="backtest_id" type="uuid" required>UUID of a completed backtest.</ParamField>
+
+```bash
+curl -O "https://api.example.com/api/v1/backtests/f47ac10b-58cc-4372-a567-0e02b2c3d479/trades/parquet"
+```
+
+---
+
+## Structured Metrics
+
+When `GET /api/v1/backtests/{backtest_id}` or a synchronous `/execute` returns a completed backtest, the `structured_metrics` field is populated. This is a typed decomposition of the flat `metrics` JSONB column into three namespaced sub-objects, computed by the engine-agnostic `compute_metrics` function so the numbers are identical regardless of which engine ran the backtest.
+
+<ResponseField name="total_return" type="float">
+  Cumulative return over the full backtest period as a decimal fraction. `0.25` = 25% total return.
+</ResponseField>
+
+<ResponseField name="bars_in_market" type="int">
+  Number of bars where the strategy held a non-zero position. Refined by engine adapters if a position series is available.
+</ResponseField>
+
+<ResponseField name="performance" type="PerformanceMetricsSchema">
+  Annualised risk-adjusted performance metrics.
+
+  <Expandable title="PerformanceMetricsSchema fields">
+    <ResponseField name="cagr" type="float">
+      Compound Annual Growth Rate. Computed as `(end_value / start_value)^(1/years) - 1`.
+    </ResponseField>
+    <ResponseField name="sharpe_ratio" type="float">
+      Annualised Sharpe ratio: `(mean_excess_return / std_return) * sqrt(bars_per_year)`. Excess return is over the configured `risk_free_rate`.
+    </ResponseField>
+    <ResponseField name="sortino_ratio" type="float">
+      Like Sharpe but uses only downside deviation (returns below the risk-free rate) in the denominator.
+    </ResponseField>
+    <ResponseField name="calmar_ratio" type="float">
+      CAGR divided by maximum drawdown. Undefined (returns 0) when max drawdown is zero.
+    </ResponseField>
+  </Expandable>
+</ResponseField>
+
+<ResponseField name="risk" type="RiskMetricsSchema">
+  Drawdown and tail-risk metrics.
+
+  <Expandable title="RiskMetricsSchema fields">
+    <ResponseField name="max_drawdown" type="float">
+      Peak-to-trough decline as a positive fraction (e.g. `0.25` = 25% drawdown).
+    </ResponseField>
+    <ResponseField name="max_drawdown_duration" type="int">
+      Length of the longest drawdown trough in bars.
+    </ResponseField>
+    <ResponseField name="var_95" type="float">
+      Historical 1-bar 95% Value-at-Risk. Negative value represents the loss threshold (e.g. `-0.012` means there is a 5% chance of losing more than 1.2% in a single bar).
+    </ResponseField>
+    <ResponseField name="cvar_95" type="float">
+      Conditional VaR (Expected Shortfall) at 95%. Mean of returns below `var_95`.
+    </ResponseField>
+    <ResponseField name="var_99" type="float">
+      Historical 1-bar 99% Value-at-Risk.
+    </ResponseField>
+    <ResponseField name="cvar_99" type="float">
+      Conditional VaR at 99%.
+    </ResponseField>
+    <ResponseField name="volatility_annualised" type="float">
+      Annualised standard deviation of bar returns: `std(returns) * sqrt(bars_per_year)`.
+    </ResponseField>
+  </Expandable>
+</ResponseField>
+
+<ResponseField name="trading" type="TradingMetricsSchema">
+  Trade-level execution statistics.
+
+  <Expandable title="TradingMetricsSchema fields">
+    <ResponseField name="total_trades" type="int">
+      Count of closed trades.
+    </ResponseField>
+    <ResponseField name="win_rate" type="float">
+      Fraction of trades with positive P&amp;L. `0.55` = 55% win rate.
+    </ResponseField>
+    <ResponseField name="profit_factor" type="float">
+      Gross profit divided by gross loss. Values above `1.0` indicate a net-profitable strategy.
+    </ResponseField>
+    <ResponseField name="avg_win" type="float">
+      Mean P&amp;L of winning trades in base currency units.
+    </ResponseField>
+    <ResponseField name="avg_loss" type="float">
+      Mean P&amp;L of losing trades (typically negative) in base currency units.
+    </ResponseField>
+    <ResponseField name="expectancy" type="float">
+      Expected P&amp;L per trade: `win_rate * avg_win + (1 - win_rate) * avg_loss`.
+    </ResponseField>
+    <ResponseField name="turnover_annualised" type="float">
+      Average fraction of portfolio rotated per year, computed as `sum(|bar_return|) / years`.
+    </ResponseField>
+  </Expandable>
+</ResponseField>
+
+The flat `metrics` dict stores the same values with prefixed keys for direct database querying:
+
+| Flat key | Structured path |
+|---|---|
+| `total_return` | `structured_metrics.total_return` |
+| `bars_in_market` | `structured_metrics.bars_in_market` |
+| `perf_cagr` | `structured_metrics.performance.cagr` |
+| `perf_sharpe_ratio` | `structured_metrics.performance.sharpe_ratio` |
+| `perf_sortino_ratio` | `structured_metrics.performance.sortino_ratio` |
+| `perf_calmar_ratio` | `structured_metrics.performance.calmar_ratio` |
+| `risk_max_drawdown` | `structured_metrics.risk.max_drawdown` |
+| `risk_max_drawdown_duration` | `structured_metrics.risk.max_drawdown_duration` |
+| `risk_var_95` | `structured_metrics.risk.var_95` |
+| `risk_cvar_95` | `structured_metrics.risk.cvar_95` |
+| `risk_var_99` | `structured_metrics.risk.var_99` |
+| `risk_cvar_99` | `structured_metrics.risk.cvar_99` |
+| `risk_volatility_annualised` | `structured_metrics.risk.volatility_annualised` |
+| `trade_total_trades` | `structured_metrics.trading.total_trades` |
+| `trade_win_rate` | `structured_metrics.trading.win_rate` |
+| `trade_profit_factor` | `structured_metrics.trading.profit_factor` |
+| `trade_avg_win` | `structured_metrics.trading.avg_win` |
+| `trade_avg_loss` | `structured_metrics.trading.avg_loss` |
+| `trade_expectancy` | `structured_metrics.trading.expectancy` |
+| `trade_turnover_annualised` | `structured_metrics.trading.turnover_annualised` |
+
+---
+
+## Comparison
+
+### Compare Multiple Backtests
+
+`POST /api/v1/backtests/compare`
+
+Side-by-side metric comparison of between 2 and 10 backtest runs. For every metric key found across any of the supplied runs, the response includes each run's value and identifies the best-performing run based on whether higher or lower is better for that metric.
+
+<Note>
+  All requested backtest IDs must exist; the endpoint returns `404` if any are missing. Backtests do not need to be completed — the raw `metrics` dict is compared regardless of status, though absent metrics simply show `null`.
+</Note>
+
+#### Request Body
+
+<ParamField body="backtest_ids" type="list[uuid]" required>
+  Between 2 and 10 backtest UUIDs to compare. Order does not affect results.
+</ParamField>
+
+#### Response — `BacktestCompareResponse`
+
+<ResponseField name="runs" type="list[BacktestCompareRow]">
+  One entry per requested backtest.
+
+  <Expandable title="BacktestCompareRow fields">
+    <ResponseField name="id" type="uuid">Backtest UUID.</ResponseField>
+    <ResponseField name="engine" type="string">Engine used.</ResponseField>
+    <ResponseField name="status" type="string">Current status.</ResponseField>
+    <ResponseField name="metrics" type="dict">Raw flat metrics dict from the database.</ResponseField>
+  </Expandable>
+</ResponseField>
+
+<ResponseField name="metric_diff" type="dict[string, MetricDiff]">
+  Keyed by flat metric name (e.g. `"perf_sharpe_ratio"`). Each value is a `MetricDiff` object.
+
+  <Expandable title="MetricDiff fields">
+    <ResponseField name="values" type="dict">
+      Maps each backtest ID (as string) to its value for this metric. Non-numeric values appear as `null`.
+    </ResponseField>
+    <ResponseField name="best_id" type="string | null">
+      UUID string of the backtest with the best value. `null` if no numeric values are available.
+    </ResponseField>
+    <ResponseField name="higher_is_better" type="bool">
+      `true` for performance metrics where a higher value is preferred; `false` for risk metrics where a lower value is preferred.
+    </ResponseField>
+  </Expandable>
+</ResponseField>
+
+**Higher-is-better metrics** (`higher_is_better: true`):
+`perf_cagr`, `perf_sharpe_ratio`, `perf_sortino_ratio`, `perf_calmar_ratio`, `total_return`, `trade_win_rate`, `trade_profit_factor`, `trade_expectancy`, `bars_in_market`
+
+**Lower-is-better metrics** (`higher_is_better: false`):
+`risk_max_drawdown`, `risk_max_drawdown_duration`, `risk_var_95`, `risk_cvar_95`, `risk_var_99`, `risk_cvar_99`, `risk_volatility_annualised`
+
+```bash
+curl -X POST https://api.example.com/api/v1/backtests/compare \
+  -H "Content-Type: application/json" \
+  -d '{
+    "backtest_ids": [
+      "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+      "9b74c980-0000-0000-0000-000000000002",
+      "1a2b3c4d-0000-0000-0000-000000000003"
+    ]
+  }'
+```
+
+```json
+{
+  "runs": [
+    {
+      "id": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+      "engine": "vectorbt",
+      "status": "completed",
+      "metrics": {"perf_sharpe_ratio": 1.42, "risk_max_drawdown": 0.18}
+    },
+    {
+      "id": "9b74c980-0000-0000-0000-000000000002",
+      "engine": "backtrader",
+      "status": "completed",
+      "metrics": {"perf_sharpe_ratio": 0.97, "risk_max_drawdown": 0.12}
+    }
+  ],
+  "metric_diff": {
+    "perf_sharpe_ratio": {
+      "values": {
+        "f47ac10b-58cc-4372-a567-0e02b2c3d479": 1.42,
+        "9b74c980-0000-0000-0000-000000000002": 0.97
+      },
+      "best_id": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+      "higher_is_better": true
+    },
+    "risk_max_drawdown": {
+      "values": {
+        "f47ac10b-58cc-4372-a567-0e02b2c3d479": 0.18,
+        "9b74c980-0000-0000-0000-000000000002": 0.12
+      },
+      "best_id": "9b74c980-0000-0000-0000-000000000002",
+      "higher_is_better": false
+    }
+  }
+}
+```
+
+---
+
+## Parameter Sweep
+
+### Run a Parameter Grid Search
+
+`POST /api/v1/backtests/sweep`
+
+Submits a grid of backtest configurations to the Celery worker pool for parallel execution. Each entry in `param_grid` is merged (shallow) over `base_config` to produce one complete `BacktestRunConfig`, so only the fields you want to vary need to appear in each grid entry. The engine ranks all completed runs by `rank_metric` and returns the leaderboard when the task finishes.
+
+<Note>
+  The sweep endpoint always dispatches asynchronously. Poll `GET /api/v1/tasks/{task_id}` to retrieve progress and the ranked leaderboard once all runs complete.
+</Note>
+
+<Warning>
+  `param_grid` is capped at **50 entries**. Requests with more than 50 override dicts will be rejected with `422 Unprocessable Entity`.
+</Warning>
+
+#### Request Body
+
+<ParamField body="strategy_id" type="string" required>
+  UUID string of the strategy to run the sweep against.
+</ParamField>
+
+<ParamField body="engine" type="string" default="vectorbt">
+  Engine to use for all runs in the grid. All entries share the same engine.
+</ParamField>
+
+<ParamField body="base_config" type="dict" required>
+  A complete `BacktestRunConfig`-compatible dict. Every key not overridden by a `param_grid` entry will use this value.
+</ParamField>
+
+<ParamField body="param_grid" type="list[dict]" required>
+  List of 1–50 override dicts. Each dict is merged over `base_config` to produce one run's configuration. Keys that appear in an entry replace the corresponding `base_config` key; all other `base_config` keys are inherited unchanged.
+</ParamField>
+
+<ParamField body="rank_metric" type="string" default="perf_sharpe_ratio">
+  Flat metric key used to rank completed runs in the leaderboard (e.g. `"perf_sharpe_ratio"`, `"perf_calmar_ratio"`, `"total_return"`).
+</ParamField>
+
+#### Response
+
+<ResponseField name="task_id" type="string">
+  Celery task UUID. Use with `GET /api/v1/tasks/{task_id}` to poll for the ranked leaderboard.
+</ResponseField>
+
+<ResponseField name="status" type="string">
+  Always `"PENDING"` immediately after dispatch.
+</ResponseField>
+
+<ResponseField name="n_configs" type="int">
+  Number of backtest configurations dispatched (equals `len(param_grid)`).
+</ResponseField>
+
+```bash
+# Sweep over three commission levels — all other settings are inherited from base_config
+curl -X POST https://api.example.com/api/v1/backtests/sweep \
+  -H "Content-Type: application/json" \
+  -d '{
+    "strategy_id": "a1b2c3d4-0000-0000-0000-000000000001",
+    "engine": "vectorbt",
+    "base_config": {
+      "symbol": "AAPL",
+      "timeframe": "1d",
+      "start_date": "2020-01-01T00:00:00",
+      "end_date": "2024-01-01T00:00:00",
+      "signal_plugin_key": "crossover_signal",
+      "signal_plugin_params": {"fast_period": 10, "slow_period": 50},
+      "bars_per_year": 252,
+      "risk_free_rate": 0.04,
+      "size_type": "percent"
+    },
+    "param_grid": [
+      {"commission": 0.0001},
+      {"commission": 0.0005},
+      {"commission": 0.001}
+    ],
+    "rank_metric": "perf_sharpe_ratio"
+  }'
+```
+
+```json
+{
+  "task_id": "d2e3f4a5-0000-0000-0000-000000000077",
+  "status": "PENDING",
+  "n_configs": 3
+}
+```
+
+<Tip>
+  Once the task completes, `GET /api/v1/tasks/{task_id}` returns the full ranked leaderboard — a list of `{config, metrics}` pairs ordered by `rank_metric` descending. The first entry is the best-performing configuration from the sweep.
+</Tip>

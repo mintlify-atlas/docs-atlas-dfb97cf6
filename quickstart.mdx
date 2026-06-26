@@ -1,47 +1,221 @@
 ---
-title: "Quickstart"
-description: "Begin with a guide on the fastest path to a successful outcome"
+title: "Get Started with Hedge Fund Backend"
+sidebarTitle: "Quickstart"
+description: "Run the Hedge Fund Backend locally, apply database migrations, and make your first strategy and backtest API calls in under 10 minutes."
 ---
 
-Describe how someone begins using your product. What is the first thing they need to do? Are there any prerequisites?
-
-A quickstart should take someone from zero to using your product. They'll get a quick win and a sense of what they can accomplish.
+This guide walks you through cloning the repository, spinning up the required infrastructure, running database migrations, and starting both the FastAPI server and the Celery worker — all on your local machine. By the end you will have a fully operational Research Layer instance and will have created your first strategy via the REST API.
 
 ## Prerequisites
 
-Before you begin, you must have:
+Before you begin, make sure the following are available on your machine:
 
-- Requirement one (for example, Node.js 18+, a free account, an API key)
-- Requirement two (for example, a compatible device, a compatible browser, a compatible operating system)
+- **Python 3.12+** — the project targets the CPython 3.12 runtime; earlier versions are not tested.
+- **Docker** — used to run Postgres, Redis, MinIO, and MLflow as local containers without a system-wide install of each service.
+- **Git** — to clone the repository.
 
-## Get started
+<Note>
+  All Python dependencies — including PyTorch, vectorbt, Backtrader, and the HuggingFace Transformers stack — are declared in `requirements.txt` and installed into a local virtualenv. No system-level installation of any ML framework is required.
+</Note>
+
+## Installation
 
 <Steps>
-  <Step title="Install">
-    Describe how to install your product or sign up.
-
+  <Step title="Clone the repository and create a virtual environment">
     ```bash
-    npm install your-package
+    git clone https://github.com/najmulhossainnj/Hedge-fund-backend.git
+    cd Hedge-fund-backend
+
+    python -m venv .venv
+    source .venv/bin/activate        # Windows: .venv\Scripts\activate
     ```
   </Step>
-  <Step title="Configure">
-    Describe any setup or configuration needed before first use.
+
+  <Step title="Install Python dependencies">
+    The full dependency set — FastAPI, SQLAlchemy, Celery, MLflow, XGBoost, vectorbt, FinBERT, and more — is pinned in `requirements.txt` for reproducibility.
 
     ```bash
-    your-cli init
+    pip install -r requirements.txt
+    ```
+
+    <Tip>
+      Installation may take a few minutes on first run due to the size of the PyTorch and vectorbt wheels. A warm pip cache on subsequent installs is significantly faster.
+    </Tip>
+  </Step>
+
+  <Step title="Start infrastructure services with Docker">
+    The platform depends on four external services: PostgreSQL (primary store), Redis (cache, Celery broker and result backend), MinIO (S3-compatible artifact store), and MLflow (experiment tracking). Run each as a Docker container:
+
+    ```bash
+    # PostgreSQL
+    docker run -d --name research-postgres \
+      -e POSTGRES_USER=postgres \
+      -e POSTGRES_PASSWORD=postgres \
+      -e POSTGRES_DB=research_layer \
+      -p 5432:5432 \
+      postgres:16-alpine
+
+    # Redis
+    docker run -d --name research-redis \
+      -p 6379:6379 \
+      redis:7-alpine
+
+    # MinIO (S3-compatible object storage)
+    docker run -d --name research-minio \
+      -e MINIO_ROOT_USER=minioadmin \
+      -e MINIO_ROOT_PASSWORD=minioadmin \
+      -p 9000:9000 -p 9001:9001 \
+      minio/minio server /data --console-address ":9001"
+
+    # MLflow tracking server (backed by MinIO for artifacts)
+    docker run -d --name research-mlflow \
+      -p 5000:5000 \
+      ghcr.io/mlflow/mlflow:v2.16.2 \
+      mlflow server --host 0.0.0.0 --port 5000
+    ```
+
+    <Note>
+      MinIO's browser console is available at `http://localhost:9001`. Log in with `minioadmin` / `minioadmin` and create two buckets manually — **`research-artifacts`** and **`feature-store`** — before running the application for the first time.
+    </Note>
+  </Step>
+
+  <Step title="Configure environment variables">
+    Copy the example environment file and edit it to match your local setup:
+
+    ```bash
+    cp .env.example .env   # if an example file exists, otherwise create .env
+    ```
+
+    Open `.env` and set (at minimum) the following variables — the defaults match the Docker containers started in the previous step:
+
+    ```bash
+    # Service identity
+    APP_NAME="Research Layer"
+    APP_ENV=local
+
+    # Database
+    DATABASE_URL=postgresql+asyncpg://postgres:postgres@localhost:5432/research_layer
+
+    # Cache + Celery broker
+    REDIS_URL=redis://localhost:6379/0
+    CELERY_BROKER_URL=redis://localhost:6379/1
+    CELERY_RESULT_BACKEND=redis://localhost:6379/2
+
+    # Object storage (MinIO)
+    S3_ENDPOINT_URL=http://localhost:9000
+    S3_ACCESS_KEY=minioadmin
+    S3_SECRET_KEY=minioadmin
+    S3_BUCKET_ARTIFACTS=research-artifacts
+    S3_BUCKET_FEATURES=feature-store
+
+    # MLflow
+    MLFLOW_TRACKING_URI=http://localhost:5000
+    MLFLOW_EXPERIMENT_NAME=research-layer
+    MLFLOW_ARTIFACT_ROOT=s3://research-artifacts/mlflow
+
+    # External Market Data Layer
+    MARKET_DATA_URL=http://localhost:8001
+
+    # Messaging
+    KAFKA_BOOTSTRAP_SERVERS=localhost:9092
+    EVENT_BACKEND=noop   # use "noop" locally if Kafka is not running
+
+    # Security
+    SECRET_KEY=change-me-in-production
+    ```
+
+    <Warning>
+      Never commit a `.env` file containing real credentials to version control. The `SECRET_KEY` default is intentionally insecure — replace it before deploying to any shared environment.
+    </Warning>
+  </Step>
+
+  <Step title="Apply database migrations">
+    Alembic manages all schema changes. Generate the initial migration from the current ORM models and then apply it:
+
+    ```bash
+    alembic revision --autogenerate -m "init schema"
+    alembic upgrade head
+    ```
+
+    On subsequent schema changes (e.g., after a `git pull`), only `alembic upgrade head` is needed.
+  </Step>
+
+  <Step title="Start the FastAPI server">
+    ```bash
+    uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+    ```
+
+    The `--reload` flag enables hot-reload on code changes — ideal for local development. For production use the Docker image instead (see the [Deployment guide](/guides/deployment)).
+
+    Once the server is up, the health endpoint confirms everything is wired correctly:
+
+    ```bash
+    curl http://localhost:8000/health
+    # {"status":"ok","service":"Research Layer","env":"local"}
     ```
   </Step>
-  <Step title="Run it">
-    Show the first thing a user does to see it working.
+
+  <Step title="Start the Celery worker (separate terminal)">
+    Long-running tasks — model training, hyperparameter tuning, backtest execution, and feature generation — are dispatched to Celery workers. Open a second terminal, activate the same virtualenv, and start a worker:
 
     ```bash
-    your-cli start
+    source .venv/bin/activate
+    celery -A app.workers.celery_app worker --loglevel=info
     ```
+
+    The worker picks up tasks from Redis and runs the engine pipelines concurrently. The Dockerfile.worker image (with `--concurrency=2`) can be used for containerised deployments.
   </Step>
 </Steps>
 
-<Tip>
-  Give people a way to get help. This could be a link to a support page, a chat with a customer support agent, or a forum for your product.
+## Your First Strategy
 
-  Example: Need help? Reach out to us at [support@yourcompany.com](mailto:support@yourcompany.com).
+With the server running, create a strategy definition using a simple `curl` request. The strategy object acts as the root entity that ties together features, models, backtests, and validation runs:
+
+```bash
+curl -X POST http://localhost:8000/api/v1/strategies \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "name": "Momentum RSI",
+    "description": "RSI-based momentum strategy",
+    "universe": ["AAPL", "MSFT"],
+    "timeframe": "1d"
+  }'
+```
+
+A successful response returns the newly created strategy record with its UUID, timestamps, and version:
+
+```json
+{
+  "id": "3fa85f64-5717-4562-b3fc-2c963f66afa6",
+  "name": "Momentum RSI",
+  "description": "RSI-based momentum strategy",
+  "universe": ["AAPL", "MSFT"],
+  "timeframe": "1d",
+  "version": 1,
+  "created_at": "2024-01-15T10:00:00Z",
+  "updated_at": "2024-01-15T10:00:00Z"
+}
+```
+
+Use the returned `id` as the `strategy_id` when creating features, backtest configs, or kicking off a model training run against this strategy's universe.
+
+<Tip>
+  Open **`http://localhost:8000/docs`** in your browser for the full interactive Swagger UI. Every endpoint is documented with request/response schemas, and you can send requests directly from the browser without writing `curl` commands.
 </Tip>
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="Strategies" icon="chess-knight" href="/concepts/strategies">
+    Learn how strategies tie together features, models, and backtest configurations into a coherent research pipeline.
+  </Card>
+  <Card title="Deployment" icon="rocket" href="/guides/deployment">
+    Deploy the API server and Celery worker as Docker containers, configure production environment variables, and connect to managed Postgres and Redis.
+  </Card>
+  <Card title="Plugin Architecture" icon="plug" href="/guides/plugins">
+    Add custom feature plugins, ML model backends, signal generators, and backtest engines by implementing a base interface and registering a module.
+  </Card>
+  <Card title="API Reference: Strategies" icon="book" href="/api/strategies">
+    Full reference for all strategy endpoints — create, read, update, delete, and promote to the Portfolio Layer.
+  </Card>
+</CardGroup>
